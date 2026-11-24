@@ -314,7 +314,7 @@ function anthropicEffortSupport(model: string): Set<MeshOutputEffort> {
  * every instruction and every value. Only lines in the first part of the prompt
  * are considered: a timestamp buried in the middle is not what ends a prefix.
  */
-function repairPrefix(instructions: string): { text: string; moved: string[] } {
+export function repairPrefix(instructions: string): { text: string; moved: string[] } {
   const lines = instructions.split("\n");
   const moved: string[] = [];
   const kept: string[] = [];
