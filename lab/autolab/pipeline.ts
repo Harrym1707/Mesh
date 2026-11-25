@@ -21,6 +21,7 @@ import {
   listHypotheses, recallText, recordFinding, recordHypothesis, setHypothesisStatus, updateExperiment, updateFinding,
   type Evidence, type Experiment, type Hypothesis, type Source,
 } from "./knowledge.js";
+import { BENCH_WORKLOAD_IDS } from "./bench-workloads.js";
 import { enqueue, type RunUsage, type Task } from "./queue.js";
 import { ROLES, type RoleDefinition } from "./roles.js";
 import { getSetting, json, logActivity, newId, nowIso, setSetting, type Database } from "./store.js";
@@ -63,15 +64,17 @@ export type PipelineDeps = {
   changedFiles: (worktree: string, baselineRef: string) => string[];
   diff: (worktree: string, baselineRef: string) => string;
   /** Install, build, typecheck and test the code in `worktree`. */
-  runChecks: (worktree: string, heartbeat: () => void) => CheckResult[];
+  runChecks: (worktree: string, heartbeat: () => void) => CheckResult[] | Promise<CheckResult[]>;
   /** Run the lab's OWN benchmark against the code in `root` (the baseline checkout or an experiment worktree). */
-  runBenchmark: (root: string, config: Record<string, unknown> | undefined, heartbeat: () => void) => BenchmarkResult;
+  runBenchmark: (root: string, config: Record<string, unknown> | undefined, heartbeat: () => void) => BenchmarkResult | Promise<BenchmarkResult>;
   /** Check out `ref` somewhere to measure the baseline; returns its root. */
-  baselineCheckout: (ref: string, heartbeat: () => void) => string;
+  baselineCheckout: (ref: string, heartbeat: () => void) => string | Promise<string>;
   /** Push the branch and, where possible, open a pull request. */
   publish: (experiment: Experiment, body: string) => { pushed: boolean; prUrl?: string; prNumber?: number; compareUrl?: string; note: string; bodyPath?: string };
   /** Content-blind production signals, when any exist. */
   productionSignals?: () => { requests: number; failureRate: number; retryRate: number; cacheReadShare: number } | undefined;
+  /** Is this commit now part of the main branch? Lets the Maintainer see a human's merge without being told. */
+  isMerged?: (ref: string) => boolean;
 };
 
 export const BENCHMARK_METRICS = ["billedCostPerTask", "inputTokensPerTask", "outputTokensPerTask", "apiCallsPerTask", "cacheReadShare"] as const;
@@ -129,7 +132,7 @@ function promptFor(db: Database, task: Task): string {
       say(`Evidence:\n${finding.evidence.map((item) => `- [${item.basis}] ${item.claim}`).join("\n") || "- none"}`);
       say(`The Researcher's recommended experiments:\n${finding.recommendedExperiments.map((item) => `- ${item}`).join("\n") || "- none"}`);
       say(`BENCHMARK METRICS YOU MAY USE: ${BENCHMARK_METRICS.join(", ")} (cacheReadShare is a share from 0 to 1, higher is better; the others are per task, lower is better; thresholds are percent improvement, or percentage points for cacheReadShare).`);
-      say(`BENCHMARK WORKLOADS: ${String(task.payload.workloads ?? "see lab/autolab/bench-workloads.ts")}. Use the workload id, or "all".`);
+      say(`BENCHMARK WORKLOADS (defined in lab/autolab/bench-workloads.ts): ${BENCH_WORKLOAD_IDS.join(", ")}. Use one workload id, or "all".`);
       say(recallText(db, `${finding.topic} ${finding.technique ?? ""}`, 10));
       break;
     }
@@ -435,18 +438,18 @@ function storeMetrics(db: Database, experimentId: string, arm: "baseline" | "exp
   }
 }
 
-function runEvaluation(db: Database, task: Task, deps: PipelineDeps, heartbeat: () => void): Record<string, unknown> {
+async function runEvaluation(db: Database, task: Task, deps: PipelineDeps, heartbeat: () => void): Promise<Record<string, unknown>> {
   const experiment = getExperiment(db, String(task.payload.experimentId));
   const hypothesis = experiment && getHypothesis(db, experiment.hypothesisId);
   if (experiment === undefined || hypothesis === undefined) throw new Error("The experiment or its hypothesis is missing.");
   updateExperiment(db, experiment.id, { status: "evaluating" }, "evaluator");
   const at = nowIso();
 
-  const checks = deps.runChecks(experiment.worktree!, heartbeat);
+  const checks = await deps.runChecks(experiment.worktree!, heartbeat);
   const config = (task.payload.benchConfig as Record<string, unknown> | undefined);
-  const baselineRoot = deps.baselineCheckout(experiment.baselineRef!, heartbeat);
-  const baseline = deps.runBenchmark(baselineRoot, config, heartbeat);
-  const measured = deps.runBenchmark(experiment.worktree!, config, heartbeat);
+  const baselineRoot = await deps.baselineCheckout(experiment.baselineRef!, heartbeat);
+  const baseline = await deps.runBenchmark(baselineRoot, config, heartbeat);
+  const measured = await deps.runBenchmark(experiment.worktree!, config, heartbeat);
   storeMetrics(db, experiment.id, "baseline", baseline, at);
   storeMetrics(db, experiment.id, "experiment", measured, at);
 
@@ -552,6 +555,17 @@ function runPublish(db: Database, task: Task, deps: PipelineDeps): Record<string
 
 function runMaintainer(db: Database, task: Task, deps: PipelineDeps): Record<string, unknown> {
   const signals: string[] = [];
+  // 0. A pull request a human merged: the experiment's commit is now on the main branch.
+  let merged = 0;
+  if (deps.isMerged !== undefined) {
+    for (const experiment of listExperiments(db).filter((entry) => entry.status === "pr_ready" || entry.status === "pr_open")) {
+      if (experiment.headRef === undefined || !deps.isMerged(experiment.headRef)) continue;
+      const at = nowIso();
+      updateExperiment(db, experiment.id, { status: "merged" }, "maintainer", at);
+      db.prepare("UPDATE implementations SET status = 'merged', merged_at = ?, approved_by = 'human', updated_at = ? WHERE experiment_id = ?").run(at, at, experiment.id);
+      merged += 1;
+    }
+  }
   // 1. Benchmark history: the latest baseline against the one before it, per workload.
   const rows = db.prepare(`SELECT workload, cost_per_success AS cost, at, git_ref FROM metrics
     WHERE source = 'benchmark' AND arm = 'baseline' ORDER BY at DESC, id DESC`).all();
@@ -589,7 +603,7 @@ function runMaintainer(db: Database, task: Task, deps: PipelineDeps): Record<str
     });
   }
   if (signals.length === 0) logActivity(db, { actor: "maintainer", kind: "maintainer.quiet", subject: `task:${task.id}`, message: "No regression in the benchmark history and no production signal." });
-  return { signals };
+  return { signals, merged };
 }
 
 // ---------------------------------------------------------------------------
@@ -611,7 +625,7 @@ export async function runTask(db: Database, task: Task, deps: PipelineDeps, hear
   }
   try {
     if (role.runtime === "code") {
-      const result = task.kind === "evaluate.benchmark" ? runEvaluation(db, task, deps, heartbeat)
+      const result = task.kind === "evaluate.benchmark" ? await runEvaluation(db, task, deps, heartbeat)
         : task.kind === "pr.prepare" ? runPublish(db, task, deps)
         : runMaintainer(db, task, deps);
       return { ok: true, result, usage: {} };

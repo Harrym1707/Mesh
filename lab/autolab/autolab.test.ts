@@ -14,6 +14,8 @@ import {
 import { backoffSeconds, claim, complete, enqueue, fail, getTask, heartbeat, listTasks, queueCounts, reapStalled, spendToday } from "./queue.js";
 import { ROLES, ROLE_IDS, roleForKind, type RoleDefinition, type RoleId } from "./roles.js";
 import { openStore, sqliteAvailable, type Database } from "./store.js";
+import { agentArguments } from "./agent-runner.js";
+import { dashboardData, validatedOptimisations, weekOf } from "./dashboard.js";
 
 const T0 = "2026-11-24T09:00:00.000Z";
 const later = (seconds: number): string => new Date(Date.parse(T0) + seconds * 1000).toISOString();
@@ -553,3 +555,85 @@ describe.skipIf(!sqliteAvailable())("the orchestrator", () => {
     expect(ROLES["red-team"].tools).not.toContain("Edit");
   });
 });
+
+describe.skipIf(!sqliteAvailable())("the dashboard and the validated-optimisation count", () => {
+  it("an empty lab shows zeros and an empty log, not examples", () => {
+    const data = dashboardData(memory(), T0) as Record<string, any>;
+    expect(data.orchestrator.alive).toBe(false);
+    expect(data.performance.validatedThisWeek).toBe(0);
+    expect(data.performance.validatedTotal).toBe(0);
+    expect(data.research.recent).toEqual([]);
+    expect(data.activity).toEqual([]);
+    expect(data.workforce).toHaveLength(7);
+    for (const worker of data.workforce) expect(worker.state).toBe("idle");
+  });
+
+  it("counts an optimisation only once a human has merged it; an open pull request is 'awaiting approval'", async () => {
+    const db = memory();
+    let merged = false;
+    const base = world({ scout: SCOUT, researcher: RESEARCH, designer: DESIGN, builder: BUILD, "red-team": REDTEAM_PASS }, { prUrl: "https://example.invalid/pull/7" });
+    const deps: PipelineDeps = { ...base.deps, isMerged: () => merged };
+    await drain(db, deps, 7);
+
+    let data = dashboardData(db) as Record<string, any>;
+    expect(data.performance.validatedTotal).toBe(0); // evaluated, challenged, PR open: still not counted
+    expect(data.performance.awaitingApproval).toBe(1);
+    expect(data.engineering.byStatus).toEqual({ pr_open: 1 });
+    expect(data.experiments.byStatus).toEqual({ pr_open: 1 });
+    expect(data.workforce.find((worker: any) => worker.role === "builder").succeeded).toBe(1);
+    expect(data.activity.length).toBeGreaterThan(10);
+
+    // The Maintainer sees nothing merged yet...
+    const { runTask } = await import("./pipeline.js");
+    const monitor = (): ReturnType<typeof runTask> => {
+      const task = enqueue(db, { kind: "maintain.monitor", role: "maintainer", title: "monitor" }).task;
+      claim(db, "m", ["maintainer"], new Date(Date.now() + 1_000).toISOString());
+      return runTask(db, { ...task, status: "running" }, deps);
+    };
+    await monitor();
+    expect(validatedOptimisations(db)).toEqual([]);
+
+    // ...then a human merges the pull request, and the next monitoring pass records it.
+    merged = true;
+    await monitor();
+    const validated = validatedOptimisations(db);
+    expect(validated).toHaveLength(1);
+    expect(validated[0]!.measuredImprovement).toBeCloseTo(10, 6);
+    expect(validated[0]!.costUnitsSaved).toBe(100); // 1,000 -> 900 on agent-loop, rag unchanged
+    expect(validated[0]!.basis).toBe("SIMULATOR");
+    data = dashboardData(db) as Record<string, any>;
+    expect(data.performance.validatedTotal).toBe(1);
+    expect(data.performance.validatedThisWeek).toBe(1);
+    expect(data.performance.awaitingApproval).toBe(0);
+    expect(listExperiments(db)[0]!.status).toBe("merged");
+  });
+
+  it("weeks start on Monday (UTC)", () => {
+    expect(weekOf("2026-11-25T10:00:00.000Z")).toBe("2026-11-23");
+    expect(weekOf("2026-11-23T00:00:00.000Z")).toBe("2026-11-23");
+    expect(weekOf("2026-11-29T23:59:59.000Z")).toBe("2026-11-23");
+    expect(weekOf("2026-11-30T00:00:00.000Z")).toBe("2026-11-30");
+  });
+});
+
+describe("how an agent is run", () => {
+  it("every agent runs with a schema, a dollar ceiling and only its own tools, and never with permission checks bypassed", () => {
+    for (const id of ROLE_IDS.filter((role) => ROLES[role].runtime === "agent")) {
+      const args = agentArguments(ROLES[id]);
+      const value = (name: string): string => args[args.indexOf(name) + 1]!;
+      expect(value("--permission-mode"), id).toBe("dontAsk");
+      expect(args.join(" "), id).not.toMatch(/bypassPermissions|dangerously/);
+      expect(Number(value("--max-budget-usd")), id).toBe(ROLES[id].budgetUsd);
+      expect(JSON.parse(value("--json-schema")), id).toEqual(ROLES[id].outputSchema);
+      expect(value("--tools").split(","), id).toEqual(ROLES[id].tools);
+      expect(args, id).toContain("--no-session-persistence");
+    }
+    // The read-only roles get no shell at all.
+    for (const id of ["scout", "researcher", "designer"] as const) {
+      expect(agentArguments(ROLES[id]).join(" ")).not.toContain("Bash");
+    }
+    expect(agentArguments(ROLES.builder)).toContain("Bash(git commit:*)");
+    expect(agentArguments(ROLES.builder).join(" ")).not.toMatch(/git push|gh pr/);
+  });
+});
+

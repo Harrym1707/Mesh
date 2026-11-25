@@ -173,8 +173,7 @@ export const ROLES: Record<RoleId, RoleDefinition> = {
     kinds: ["build.implement"],
     tools: ["Read", "Grep", "Glob", "Edit", "Write", "Bash"],
     shell: [
-      "Bash(corepack pnpm install:*)", "Bash(corepack pnpm build:*)", "Bash(corepack pnpm typecheck:*)", "Bash(corepack pnpm lab\\:cache:*)",
-      "Bash(npx vitest run:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git add:*)", "Bash(git commit:*)", "Bash(git log:*)",
+      "Bash(corepack pnpm:*)", "Bash(npx vitest:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git add:*)", "Bash(git commit:*)", "Bash(git log:*)",
     ],
     workspace: "experiment",
     budgetUsd: 6,
@@ -205,7 +204,7 @@ export const ROLES: Record<RoleId, RoleDefinition> = {
     runtime: "agent",
     kinds: ["redteam.review"],
     tools: ["Read", "Grep", "Glob", "Bash"],
-    shell: ["Bash(npx vitest run:*)", "Bash(corepack pnpm typecheck:*)", "Bash(corepack pnpm lab\\:cache:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)"],
+    shell: ["Bash(npx vitest:*)", "Bash(corepack pnpm:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)"],
     workspace: "experiment",
     budgetUsd: 2.5,
     timeoutSeconds: 1_500,
