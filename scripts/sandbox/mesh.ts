@@ -3,12 +3,16 @@
  *
  * MESH is always started with `--no-theo`, and nothing in the sandbox ever
  * runs MESH's `optimise`. Theo's auto-apply is forbidden on real traffic until
- * its quality graders are validated, and the sandbox's traffic is real. The
- * policy in force is whatever ~/.mesh/theo-policy.json already holds; the
- * sandbox only reads it (through MESH), exactly as `real-bill` does.
+ * its quality graders are validated, and the sandbox's traffic is real.
+ *
+ * A checkout or a named binary is started with HOME pointing at an empty
+ * folder of ours, so MESH writes and uses its default policy: what the report
+ * shows is what a fresh install does, whatever this machine's ~/.mesh holds.
+ * Only `--installed` runs against the real home, and so against the policy
+ * installed there; the report says which.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { REPO, cleanEnv, freePort, stopGroup, waitForHealth } from "../lib/claude-harness.js";
@@ -68,15 +72,20 @@ export function identifyMesh(target: MeshTarget): MeshIdentity {
     try { version = (JSON.parse(readFileSync(join(REPO, "packages/cli/package.json"), "utf8")) as { version: string }).version; } catch { /* keep unknown */ }
     const commit = git(["log", "-1", "--format=%h", "--", "packages"]);
     const dirty = git(["status", "--porcelain", "--", "packages"]);
-    return { version, build: `checkout@${commit !== null && commit !== "" ? commit : "unknown"}${dirty !== null && dirty !== "" ? "+dirty" : ""}`, bin };
+    return { version, build: `checkout@${commit !== null && commit !== "" ? commit : "unknown"}${dirty !== null && dirty !== "" ? "+dirty" : ""}`, bin, policy: policyOf(target) };
   }
   const run = spawnSync(command, [...prefix, "version", "--json"], { cwd, env: cleanEnv({}), encoding: "utf8", timeout: 60_000 });
   try {
     const said = JSON.parse(`${run.stdout}`.trim().split("\n").pop() ?? "") as { version?: string; build?: string };
-    return { version: said.version ?? "unknown", build: said.build ?? "unknown", bin };
+    return { version: said.version ?? "unknown", build: said.build ?? "unknown", bin, policy: policyOf(target) };
   } catch {
-    return { version: "unknown", build: "unknown", bin };
+    return { version: "unknown", build: "unknown", bin, policy: policyOf(target) };
   }
+}
+
+/** Which policy the MESH under test runs with. See the note at the top of this file. */
+export function policyOf(target: MeshTarget): "default" | "installed" {
+  return target.kind === "installed" ? "installed" : "default";
 }
 
 export type RunningMesh = { url: string; stop(): void; healthy(): Promise<boolean> };
@@ -90,7 +99,14 @@ export async function startMesh(target: MeshTarget, ledgerDir: string, live: Set
   const port = await freePort();
   // --no-theo is not optional here. See the note at the top of this file.
   const args = [...prefix, "start", "--no-install", "--no-theo", "--port", String(port), "--ledger", ledgerDir];
-  const child = spawn(command, args, { cwd, env: cleanEnv({}), stdio: "ignore", detached: true });
+  const extra: Record<string, string> = {};
+  if (policyOf(target) === "default") {
+    // An empty home beside the ledger: MESH creates its default policy there.
+    const home = join(dirname(ledgerDir), "mesh-home");
+    mkdirSync(home, { recursive: true });
+    extra.HOME = home;
+  }
+  const child = spawn(command, args, { cwd, env: cleanEnv(extra), stdio: "ignore", detached: true });
   live.add(child);
   child.on("exit", () => live.delete(child));
   child.on("error", () => live.delete(child)); // could not be started; the health check below reports it

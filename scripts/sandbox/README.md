@@ -61,5 +61,8 @@ proportion to them.
   minutes if none is given), and without `--loop` the runner stops (exit 2).
 - **Theo.** MESH is always started with `--no-theo`, and nothing here runs
   `optimise`. Theo's auto-apply is forbidden on real traffic until its quality
-  graders are validated. The policy in force is whatever `~/.mesh/theo-policy.json`
-  already holds.
+  graders are validated.
+- **Policy.** A checkout or `--mesh-bin` build is started in an empty home, so
+  it runs MESH's default policy: the report shows what a fresh install does.
+  `--installed` uses this machine's `~/.mesh` policy. The report's "MESH
+  policy" line says which, and the two are never mixed in one block.

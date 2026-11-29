@@ -106,7 +106,7 @@ export type Report = {
   costBasis: string;
   /** The sum of every registered task's weight: what each workload's weight is out of. */
   totalWeight: number;
-  mesh: { version: string; build: string; bins: string[] };
+  mesh: { version: string; build: string; policy: string; bins: string[] };
   from: string | null;
   to: string | null;
   runs: number;
@@ -162,6 +162,12 @@ export function compare(rows: RunRow[], other: PathName): Comparison {
   };
 }
 
+const POLICY_NOTE: Record<string, string> = {
+  default: "default: MESH was started in an empty home, so this is what a fresh install does. Theo off.",
+  installed: "installed: this machine's ~/.mesh policy, which may differ from a fresh install. Theo off.",
+  unrecorded: "not recorded (rows from before the policy was noted; MESH read this machine's ~/.mesh)",
+};
+
 export type Weights = { byWorkload: Record<string, number>; total: number };
 
 function block(workload: string, rows: RunRow[], weights: Weights): Block {
@@ -196,7 +202,7 @@ function phaseReport(phase: Phase, rows: RunRow[], weights: Weights): PhaseRepor
 export function buildReports(rows: Row[], weights: Weights = workloadWeights()): Report[] {
   const builds = new Map<string, Row[]>();
   for (const row of rows) {
-    const key = `${row.mesh.version}\u0000${row.mesh.build}`;
+    const key = `${row.mesh.version}\u0000${row.mesh.build}\u0000${row.mesh.policy ?? "unrecorded"}`;
     builds.set(key, [...(builds.get(key) ?? []), row]);
   }
   return [...builds.values()].map((mine) => {
@@ -217,7 +223,7 @@ export function buildReports(rows: Row[], weights: Weights = workloadWeights()):
     return {
       costBasis: COST_BASIS,
       totalWeight: weights.total,
-      mesh: { version: mine[0]!.mesh.version, build: mine[0]!.mesh.build, bins: [...new Set(mine.map((row) => row.mesh.bin))] },
+      mesh: { version: mine[0]!.mesh.version, build: mine[0]!.mesh.build, policy: mine[0]!.mesh.policy ?? "unrecorded", bins: [...new Set(mine.map((row) => row.mesh.bin))] },
       from: times[0] ?? null,
       to: times[times.length - 1] ?? null,
       runs: runs.length,
@@ -283,6 +289,7 @@ export function renderReport(report: Report): string {
     "MESH sandbox report",
     `  ${COST_BASIS}`,
     `  MESH build   ${report.mesh.version} (${report.mesh.build})   ${report.mesh.bins.join(", ")}`,
+    `  MESH policy  ${POLICY_NOTE[report.mesh.policy] ?? report.mesh.policy}`,
     `  Runs         ${report.runs} in ${report.rounds} round${report.rounds === 1 ? "" : "s"}, ${day(report.from)} to ${day(report.to)}` +
       (report.limitStops > 0 ? `, ${report.limitStops} usage-limit stop${report.limitStops === 1 ? "" : "s"} (not counted as failures)` : ""),
     `  Models       ${report.models.join(", ") || "-"}   Claude Code ${report.claudeVersions.join(", ") || "-"}`,

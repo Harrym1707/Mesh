@@ -96,6 +96,8 @@ export type MeshIdentity = {
   build: string;
   /** The binary or entry file that was started. */
   bin: string;
+  /** "default": started in an empty home, so a fresh install's policy. "installed": this machine's ~/.mesh. */
+  policy?: "default" | "installed";
 };
 
 type RowBase = {
