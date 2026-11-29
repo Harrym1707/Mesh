@@ -15,26 +15,30 @@ corepack pnpm sandbox --tasks lean-control,tool-heavy
 corepack pnpm sandbox --loop             # rounds for ever; Ctrl+C stops cleanly
 corepack pnpm sandbox:report             # print the report again
 corepack pnpm sandbox --dry-run          # show what would run; calls nothing
+corepack pnpm sandbox --tasks doc-qa-small --capture /tmp/cap   # cheap cache probe, requests saved
+corepack pnpm sandbox:capture-diff /tmp/cap                     # where two sessions part
 ```
 
 Options: `--paths direct,mesh` · `--rounds N` · `--per-round N` · `--seed N` ·
 `--max-runs-per-hour N` (default 40) · `--model <id>` (default
 `claude-haiku-4-5`) · `--claude <path>` · `--installed` (test `~/.mesh/bin/mesh`)
 · `--mesh-bin <path>` (another build, to compare two) · `--out <dir>` (default
-`~/.mesh-sandbox`) · `--json`. Report filters: `--mesh-build <id>`, `--since <date>`.
+`~/.mesh-sandbox`) · `--json` · `--capture <dir>` · `--no-token-reminder` ·
+`--shared-cache`. Report filters: `--mesh-build <id>`, `--since <date>`.
 
 Each run appends one line to `<out>/runs.jsonl`: time, round, task, path, phase,
-model, Claude Code and MESH versions, tokens per model by class, cost, turns,
-duration, grade. Nothing else about the machine is recorded and nothing is sent
-anywhere. `~/.claude/settings.json` is never written (its hash is checked); the
+model, Claude Code and MESH versions, tokens per model by class (cache reads
+and writes among them), cost, turns, duration, grade, and on the mesh path what
+MESH's ledger says its levers did. Nothing else about the machine is recorded
+and nothing is sent anywhere. `~/.claude/settings.json` is never written (its hash is checked); the
 proxy address goes only into the child's environment.
 
 ## Read the report
 
 - Costs are **API-rate equivalents**: the runs use a Claude subscription login,
   priced at MESH's published price list. Nothing was invoiced.
-- Read the **REPEAT** phase (second of two back-to-back runs, cache warm). FIRST
-  depends on what happened to be cached before it.
+- Read the **REPEAT** phase (second of two back-to-back runs, reading the cache
+  its own first run wrote). FIRST is each path's cold run.
 - `mesh against pass-through` is MESH's own effect; `mesh against direct` also
   includes what Claude Code does differently behind a proxy.
 - Each figure is the median of paired differences within a round, with its
@@ -42,6 +46,32 @@ proxy address goes only into the child's environment.
   Under four pairs it says so.
 - **QUALITY REGRESSION** means MESH passed less often than direct. That is a
   failure whatever was saved.
+- **Pairs set aside, cache state differs**: one run wrote to the cache what the
+  other read. A write costs up to twenty times a read, so that pair's
+  difference is cache state, not a saving; it is counted, not averaged in. If
+  MESH is the warm side every time, look into it; if it splits, it was chance.
+- **MESH levers that acted** comes from MESH's own ledger for those runs.
+
+## What keeps the comparison fair
+
+The provider caches a request by its exact prefix, and a cache write costs many
+times a read, so cache luck swamps any lever. Three things keep it out:
+
+- **A tag per path and round** at the head of the task's own content (its
+  system prompt; the tool definitions for `tool-heavy`). No path can read what
+  another wrote; a path's repeat run reads exactly what its first run wrote.
+- **A settling call at each change of path.** Claude Code 2.1.330 adds a
+  `<total_tokens>` reminder ahead of the task's content when talking to
+  Anthropic directly and not behind a proxy, and decides which from state its
+  previous session saved. So the first session after a change of path sends the
+  other path's bytes and misses the cache. One throwaway call (about 500
+  tokens, not recorded) absorbs that. `--no-token-reminder` pins the reminder
+  off everywhere instead, which also removes it from the direct path, where
+  real sessions carry it.
+- **Per-call usage.** A resumed call reports the session's running totals; the
+  runner subtracts what the session had already reported.
+
+Rows from before these (schema 1) are not read by the report.
 
 ## Add a task
 

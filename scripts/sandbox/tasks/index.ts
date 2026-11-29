@@ -10,7 +10,7 @@
 import type { Task, TaskDefinition } from "../types.js";
 import { batchClassify } from "./batch-classify.js";
 import { codingFix } from "./coding-fix.js";
-import { docQa } from "./doc-qa.js";
+import { docQa, docQaSmall } from "./doc-qa.js";
 import { leanControl } from "./lean-control.js";
 import { supportChat } from "./support-chat.js";
 import { toolHeavy } from "./tool-heavy.js";
@@ -24,7 +24,12 @@ export const TASKS: readonly Task[] = [
   entry(toolHeavy, 12),
   entry(batchClassify, 6),
   entry(leanControl, 6),
+  // Weight zero: never drawn and not part of --all. Run it by name (--tasks doc-qa-small).
+  entry(docQaSmall, 0),
 ];
+
+/** Every task that stands for a share of spend: what --all runs. */
+export const weightedTasks = (all: readonly Task[] = TASKS): Task[] => all.filter((task) => task.weight > 0);
 
 export function selectTasks(ids: readonly string[] | undefined, all: readonly Task[] = TASKS): Task[] {
   if (ids === undefined) return [...all];

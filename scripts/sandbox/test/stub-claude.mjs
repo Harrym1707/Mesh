@@ -10,7 +10,11 @@
  *   plan.json     { replies: [{ match, reply, write? }], defaultReply?,
  *                   limitOnCalls?: number[], limitMessage?, secondModel? }
  *   calls.jsonl   one line per call: arguments, working folder, prompt, environment
- *   sessions.json the prompts of every persisted session, for --resume
+ *   sessions.json the prompts and running token totals of every persisted session, for --resume
+ *
+ * Like the real CLI, a resumed call reports `modelUsage` for the whole session
+ * so far (the totals are restored and added to), while the top-level `usage`
+ * is this call's alone.
  *
  * In a reply, "{{history}}" becomes every prompt of the session so far, so a
  * test can tell whether steps were chained into one session. `write` is a map
@@ -60,6 +64,7 @@ process.stdin.on("end", () => {
       ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL ?? null,
       ENABLE_TOOL_SEARCH: process.env.ENABLE_TOOL_SEARCH ?? null,
       MAX_THINKING_TOKENS: process.env.MAX_THINKING_TOKENS ?? null,
+      CLAUDE_CODE_TOTAL_TOKENS_REMINDER: process.env.CLAUDE_CODE_TOTAL_TOKENS_REMINDER ?? null,
     },
     envKeys: Object.keys(process.env).sort(),
   })}\n`);
@@ -87,12 +92,9 @@ process.stdin.on("end", () => {
     process.exit(1);
   }
   const sessionId = resumed ?? `stub-session-${n}`;
-  const earlier = sessions[sessionId] ?? [];
+  const earlier = sessions[sessionId]?.prompts ?? [];
+  const before = sessions[sessionId]?.totals ?? {};
   const history = [...earlier, prompt];
-  if (!flags.includes("--no-session-persistence")) {
-    sessions[sessionId] = history;
-    writeFileSync(sessionsPath, JSON.stringify(sessions));
-  }
 
   const chosen = (plan.replies ?? []).find((entry) => prompt.includes(entry.match));
   for (const [path, content] of Object.entries(chosen?.write ?? {})) {
@@ -108,18 +110,27 @@ process.stdin.on("end", () => {
   const cacheRead = tokens(earlier.join(""));
   const cacheWrite = tokens(prompt);
   const write1h = Math.floor(cacheWrite * 0.6);
-  const modelUsage = {
+  const thisCall = {
     [model]: {
       inputTokens: fresh, outputTokens: 5, cacheReadInputTokens: cacheRead, cacheCreationInputTokens: cacheWrite,
       cacheCreationEphemeral5mInputTokens: cacheWrite - write1h, cacheCreationEphemeral1hInputTokens: write1h,
-      webSearchRequests: 0, costUSD: 0, contextWindow: 200000,
     },
   };
   if (plan.secondModel !== undefined) {
-    modelUsage[plan.secondModel] = {
+    thisCall[plan.secondModel] = {
       inputTokens: 7, outputTokens: 2, cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
-      cacheCreationEphemeral5mInputTokens: 0, cacheCreationEphemeral1hInputTokens: 0, webSearchRequests: 0, costUSD: 0, contextWindow: 200000,
+      cacheCreationEphemeral5mInputTokens: 0, cacheCreationEphemeral1hInputTokens: 0,
     };
+  }
+  // The session's running totals: what the real CLI prints as modelUsage.
+  const modelUsage = {};
+  for (const id of new Set([...Object.keys(before), ...Object.keys(thisCall)])) {
+    modelUsage[id] = { webSearchRequests: 0, costUSD: 0, contextWindow: 200000 };
+    for (const key of Object.keys(thisCall[model])) modelUsage[id][key] = (before[id]?.[key] ?? 0) + (thisCall[id]?.[key] ?? 0);
+  }
+  if (!flags.includes("--no-session-persistence")) {
+    sessions[sessionId] = { prompts: history, totals: modelUsage };
+    writeFileSync(sessionsPath, JSON.stringify(sessions));
   }
   console.log(JSON.stringify({
     ...base, subtype: "success", is_error: false, api_error_status: null, num_turns: 1, result: reply, session_id: sessionId,

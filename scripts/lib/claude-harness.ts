@@ -67,14 +67,62 @@ export function priceModel(id: string, tokens: Omit<ModelTokens, "usd">, write1h
   return priced.status === "priced" ? priced.costUsd : null;
 }
 
-/** Forwards every request to api.anthropic.com unchanged. Logs and stores nothing. */
-export function startPassThrough(port: number): Promise<http.Server> {
+/** One request and its answer, as the pass-through saw them. Only built when someone asks for it. */
+export type Exchange = {
+  method: string;
+  url: string;
+  headers: http.IncomingHttpHeaders;
+  body: Buffer;
+  status: number;
+  responseHeaders: http.IncomingHttpHeaders;
+  /** The answer as it came (possibly compressed), up to `RESPONSE_KEEP_BYTES`. */
+  response: Buffer;
+};
+
+export type PassThroughOptions = {
+  /** Where to forward. Default: https://api.anthropic.com. Tests point this at a local fake. */
+  upstream?: { protocol: "http:" | "https:"; host: string; port: number };
+  /**
+   * Opt-in: called after each exchange with a copy of what passed through.
+   * The bytes forwarded are the same with or without it.
+   */
+  onExchange?: (exchange: Exchange) => void;
+};
+
+const RESPONSE_KEEP_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Forwards every request to api.anthropic.com unchanged. Logs and stores
+ * nothing unless the caller passes `onExchange`.
+ */
+export function startPassThrough(port: number, options: PassThroughOptions = {}): Promise<http.Server> {
+  const target = options.upstream ?? { protocol: "https:" as const, host: "api.anthropic.com", port: 443 };
+  const send = target.protocol === "https:" ? https.request : http.request;
   const server = http.createServer((request, response) => {
-    const upstream = https.request(
-      { host: "api.anthropic.com", port: 443, method: request.method, path: request.url, headers: { ...request.headers, host: "api.anthropic.com" } },
-      (reply) => { response.writeHead(reply.statusCode ?? 502, reply.headers); reply.pipe(response); },
+    const watch = options.onExchange;
+    const sent: Buffer[] = [];
+    const got: Buffer[] = [];
+    let kept = 0;
+    const upstream = send(
+      { host: target.host, port: target.port, method: request.method, path: request.url, headers: { ...request.headers, host: target.host } },
+      (reply) => {
+        response.writeHead(reply.statusCode ?? 502, reply.headers);
+        if (watch !== undefined) {
+          reply.on("data", (chunk: Buffer) => { if (kept < RESPONSE_KEEP_BYTES) { got.push(chunk); kept += chunk.length; } });
+          reply.on("end", () => {
+            try {
+              watch({
+                method: request.method ?? "GET", url: request.url ?? "", headers: request.headers,
+                body: Buffer.concat(sent), status: reply.statusCode ?? 502, responseHeaders: reply.headers, response: Buffer.concat(got),
+              });
+            } catch { /* a capture that fails must never break the request */ }
+          });
+        }
+        reply.pipe(response);
+      },
     );
     upstream.on("error", (error) => { response.writeHead(502); response.end(error.message); });
+    if (watch !== undefined) request.on("data", (chunk: Buffer) => { sent.push(chunk); });
     request.pipe(upstream);
   });
   return new Promise((done) => server.listen(port, "127.0.0.1", () => done(server)));

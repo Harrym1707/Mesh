@@ -115,11 +115,14 @@ export const toolHeavy: TaskDefinition = {
   id: "tool-heavy",
   workload: "tool-heavy agent",
   description: "A custom agent with thirty MCP tools on every request; the job needs three of them, in order.",
-  setup: (workdir) => {
+  setup: (workdir, run) => {
     writeFileSync(join(workdir, DATA_FILE), `${JSON.stringify(fixture.data, null, 2)}\n`);
+    // The tool definitions come before everything else in the provider's cache
+    // key, so the run's tag has to be in them for the paths not to share it.
+    const tag = run?.tag !== undefined ? ["--tag", run.tag] : [];
     writeFileSync(join(workdir, MCP_FILE), `${JSON.stringify({
       mcpServers: {
-        ops: { command: process.execPath, args: [SERVER, "--data", join(workdir, DATA_FILE), "--log", join(workdir, LOG_FILE)] },
+        ops: { command: process.execPath, args: [SERVER, "--data", join(workdir, DATA_FILE), "--log", join(workdir, LOG_FILE), ...tag] },
       },
     }, null, 2)}\n`);
   },

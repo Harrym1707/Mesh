@@ -88,18 +88,21 @@ export function policyOf(target: MeshTarget): "default" | "installed" {
   return target.kind === "installed" ? "installed" : "default";
 }
 
-export type RunningMesh = { url: string; stop(): void; healthy(): Promise<boolean> };
+export type RunningMesh = { url: string; stop(): void; healthy(): Promise<boolean>; ledgerDir?: string };
 
 /**
  * Start MESH on a free port as `real-bill` does: never wired into Claude Code
  * (`--no-install`), never optimising (`--no-theo`), ledger in a folder of ours.
  */
-export async function startMesh(target: MeshTarget, ledgerDir: string, live: Set<ChildProcess>): Promise<RunningMesh> {
+export async function startMesh(target: MeshTarget, ledgerDir: string, live: Set<ChildProcess>, upstream?: string): Promise<RunningMesh> {
   const { command, prefix, cwd } = launch(target);
   const port = await freePort();
   // --no-theo is not optional here. See the note at the top of this file.
   const args = [...prefix, "start", "--no-install", "--no-theo", "--port", String(port), "--ledger", ledgerDir];
   const extra: Record<string, string> = {};
+  // Only with --capture: MESH forwards to a recording pass-through of ours,
+  // which forwards to the provider, so what MESH sent on can be seen.
+  if (upstream !== undefined) extra.MESH_ANTHROPIC_UPSTREAM = upstream;
   if (policyOf(target) === "default") {
     // An empty home beside the ledger: MESH creates its default policy there.
     const home = join(dirname(ledgerDir), "mesh-home");
@@ -115,5 +118,29 @@ export async function startMesh(target: MeshTarget, ledgerDir: string, live: Set
     stop();
     throw new Error(`MESH did not answer on port ${port}.`);
   }
-  return { url: `http://127.0.0.1:${port}`, stop, healthy: () => waitForHealth(port, 4) };
+  return { url: `http://127.0.0.1:${port}`, stop, healthy: () => waitForHealth(port, 4), ledgerDir };
+}
+
+/**
+ * What MESH's ledger recorded from line `from` on: how many requests, and how
+ * many times each lever acted. The ledger is MESH's own account of what it did
+ * to a request, so this is how a run knows whether any lever touched it.
+ */
+export function readLedger(ledgerDir: string, from = 0): { lines: number; requests: number; levers: Record<string, number> } {
+  const path = join(ledgerDir, "proxy-anthropic.jsonl");
+  if (!existsSync(path)) return { lines: 0, requests: 0, levers: {} };
+  const all = readFileSync(path, "utf8").split("\n").filter((line) => line.trim() !== "");
+  const levers: Record<string, number> = {};
+  let requests = 0;
+  for (const line of all.slice(from)) {
+    try {
+      const parsed = JSON.parse(line) as { event?: Record<string, unknown> } & Record<string, unknown>;
+      const event = (parsed.event ?? parsed) as { levers?: Array<{ leverId?: string }> };
+      requests += 1;
+      for (const lever of event.levers ?? []) {
+        if (typeof lever.leverId === "string") levers[lever.leverId] = (levers[lever.leverId] ?? 0) + 1;
+      }
+    } catch { /* a line being written as we read */ }
+  }
+  return { lines: all.length, requests, levers };
 }

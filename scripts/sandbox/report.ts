@@ -10,11 +10,19 @@
  *
  * A saving that breaks the answer is a failure: any workload where MESH passes
  * less often than direct is flagged, whatever it saved.
+ *
+ * A cache hit on one side and a miss on the other is not a saving either. A
+ * cache write costs many times a cache read, so a pair where one run wrote a
+ * prefix the other read differs in cost by far more than any lever saves, for
+ * a reason that has nothing to do with the path. Such pairs are set aside from
+ * the median and counted, with which side was the warm one: if MESH is warm
+ * every time, that is an effect worth a look; if it splits, it was chance.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { workloadWeights } from "./tasks/index.js";
-import { ALL_PATHS, type PathName, type Phase, type Row, type RunRow } from "./types.js";
+import { ALL_PATHS, ROW_SCHEMA, type Conditions, type PathName, type Phase, type Row, type RunRow } from "./types.js";
+import { publishedPrice, type Pricer } from "./usage.js";
 
 export type ReportFilter = {
   /** Keep rows whose MESH build or version equals this, or whose build contains it. */
@@ -25,18 +33,28 @@ export type ReportFilter = {
   since?: string;
 };
 
-export function readRows(file: string): Row[] {
-  if (!existsSync(file)) return [];
+/**
+ * The rows of a runs file in the current schema, and how many older ones were
+ * left out. Older rows over-counted resumed sessions and shared a cache
+ * between paths, so they cannot be mixed with these.
+ */
+export function readRunsFile(file: string): { rows: Row[]; older: number } {
+  if (!existsSync(file)) return { rows: [], older: 0 };
   const rows: Row[] = [];
+  let older = 0;
   for (const line of readFileSync(file, "utf8").split("\n")) {
     if (line.trim() === "") continue;
     try {
       const row = JSON.parse(line) as Row;
-      if (row.kind === "run" || row.kind === "limit") rows.push(row);
+      if (row.kind !== "run" && row.kind !== "limit") continue;
+      if ((row.schema as number) === ROW_SCHEMA) rows.push(row);
+      else older += 1;
     } catch { /* a line cut short by a crash: skip it */ }
   }
-  return rows;
+  return { rows, older };
 }
+
+export const readRows = (file: string): Row[] => readRunsFile(file).rows;
 
 export function filterRows(rows: Row[], filter: ReportFilter): Row[] {
   let since: number | null = null;
@@ -75,6 +93,9 @@ export type PathStats = {
   runs: number;
   passed: number;
   errors: number;
+  /** Median cache tokens read and written, over the same runs as the cost. */
+  medianCacheRead: number | null;
+  medianCacheWrite: number | null;
 };
 
 export type Comparison = {
@@ -87,6 +108,11 @@ export type Comparison = {
   noise: boolean;
   /** Fewer than four pairs: the range means little yet. */
   fewPairs: boolean;
+  /** Pairs left out of the figures above because the two runs were in different cache states. */
+  setAside: number;
+  /** Of those, how many had MESH as the side that read what the other wrote, and the reverse. */
+  meshWarm: number;
+  meshCold: number;
 };
 
 export type Block = {
@@ -98,6 +124,9 @@ export type Block = {
   meshVsPassthrough: Comparison;
   /** MESH passed less often than direct. */
   qualityRegression: boolean;
+  /** From MESH's own ledger, over the mesh-path runs: requests it handled and how often each lever acted. */
+  meshRequests: number;
+  meshLevers: Record<string, number>;
 };
 
 export type PhaseReport = { phase: Phase; workloads: Block[]; overall: Block };
@@ -107,6 +136,7 @@ export type Report = {
   /** The sum of every registered task's weight: what each workload's weight is out of. */
   totalWeight: number;
   mesh: { version: string; build: string; policy: string; bins: string[] };
+  conditions: Conditions;
   from: string | null;
   to: string | null;
   runs: number;
@@ -125,30 +155,82 @@ export const COST_BASIS =
 
 const usable = (row: RunRow): boolean => row.error === null && row.costUsd !== null;
 
-function pathStats(rows: RunRow[]): PathStats {
-  const priced = rows.filter(usable).map((row) => row.costUsd!);
+/** A run's cache tokens over every model it used. */
+export function cacheTokens(row: RunRow): { read: number; write: number; write1h: number } {
+  const models = Object.values(row.usage);
   return {
-    samples: priced.length,
-    medianUsd: median(priced),
-    runs: rows.length,
-    passed: rows.filter((row) => row.pass).length,
-    errors: rows.filter((row) => row.error !== null).length,
+    read: models.reduce((sum, model) => sum + model.cacheRead, 0),
+    write: models.reduce((sum, model) => sum + model.cacheWrite5m + model.cacheWrite1h, 0),
+    write1h: models.reduce((sum, model) => sum + model.cacheWrite1h, 0),
   };
 }
 
+function pathStats(rows: RunRow[]): PathStats {
+  const good = rows.filter(usable);
+  return {
+    samples: good.length,
+    medianUsd: median(good.map((row) => row.costUsd!)),
+    runs: rows.length,
+    passed: rows.filter((row) => row.pass).length,
+    errors: rows.filter((row) => row.error !== null).length,
+    medianCacheRead: median(good.map((row) => cacheTokens(row).read)),
+    medianCacheWrite: median(good.map((row) => cacheTokens(row).write)),
+  };
+}
+
+/** Under this share of the cheaper run's cost, a difference in cache state is not worth setting a pair aside for. */
+const CACHE_STATE_SHARE = 0.02;
+
+/**
+ * Whether two runs of a pair were in different cache states, and which was the
+ * cold one. The sign of it is tokens that one run wrote to the cache and the
+ * other read from it: one side's writes are higher and its reads lower by
+ * about the same amount. (A lever that removes tokens lowers both, which is
+ * not this.) It counts when what those tokens cost extra as writes is at least
+ * 2% of the cheaper run.
+ */
+export function cacheStateDiffers(mesh: RunRow, other: RunRow, price: Pricer = publishedPrice): "mesh-cold" | "mesh-warm" | null {
+  const a = cacheTokens(mesh);
+  const b = cacheTokens(other);
+  const meshCold = Math.min(a.write - b.write, b.read - a.read);
+  const meshWarm = Math.min(b.write - a.write, a.read - b.read);
+  const moved = Math.max(meshCold, meshWarm);
+  if (moved < 64) return null;
+  const cold = meshCold >= meshWarm ? mesh : other;
+  // Price the moved tokens as the cold run wrote them, against reading them.
+  const [model] = Object.entries(cold.usage).sort((left, right) =>
+    (right[1].cacheWrite5m + right[1].cacheWrite1h) - (left[1].cacheWrite5m + left[1].cacheWrite1h))[0] ?? [];
+  const blank = { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
+  const coldTokens = cacheTokens(cold);
+  const asWrite = model === undefined ? null : price(model, coldTokens.write1h * 2 >= coldTokens.write ? { ...blank, cacheWrite1h: moved } : { ...blank, cacheWrite5m: moved });
+  const asRead = model === undefined ? null : price(model, { ...blank, cacheRead: moved });
+  const cheaper = Math.min(mesh.costUsd ?? Infinity, other.costUsd ?? Infinity);
+  const matters = asWrite !== null && asRead !== null && Number.isFinite(cheaper)
+    ? asWrite - asRead >= CACHE_STATE_SHARE * cheaper
+    : moved >= 1024; // unpriced: fall back to a prefix big enough to be a cache entry of its own
+  if (!matters) return null;
+  return meshCold >= meshWarm ? "mesh-cold" : "mesh-warm";
+}
+
 /** Pair MESH with another path on the same task in the same round, and summarise the differences. */
-export function compare(rows: RunRow[], other: PathName): Comparison {
+export function compare(rows: RunRow[], other: PathName, price: Pricer = publishedPrice): Comparison {
   const key = (row: RunRow): string => `${row.round}\u0000${row.draw ?? 0}\u0000${row.task}`;
   const others = new Map<string, RunRow>();
   for (const row of rows) if (row.path === other && usable(row)) others.set(key(row), row);
   const differences: number[] = [];
+  let meshWarm = 0;
+  let meshCold = 0;
   for (const row of rows) {
     if (row.path !== "mesh" || !usable(row)) continue;
     const pair = others.get(key(row));
     if (pair === undefined || pair.costUsd === 0) continue;
+    const state = cacheStateDiffers(row, pair, price);
+    if (state === "mesh-warm") { meshWarm += 1; continue; }
+    if (state === "mesh-cold") { meshCold += 1; continue; }
     differences.push(((row.costUsd! - pair.costUsd!) / pair.costUsd!) * 100);
   }
-  if (differences.length === 0) return { pairs: 0, medianPercent: null, q1: null, q3: null, noise: false, fewPairs: true };
+  const aside = { setAside: meshWarm + meshCold, meshWarm, meshCold };
+  if (differences.length === 0) return { pairs: 0, medianPercent: null, q1: null, q3: null, noise: false, fewPairs: true, ...aside };
   const sorted = differences.sort((a, b) => a - b);
   const q1 = quantile(sorted, 0.25);
   const q3 = quantile(sorted, 0.75);
@@ -159,6 +241,7 @@ export function compare(rows: RunRow[], other: PathName): Comparison {
     q3,
     noise: q1 <= 0 && q3 >= 0 && q1 !== q3,
     fewPairs: sorted.length < 4,
+    ...aside,
   };
 }
 
@@ -175,6 +258,13 @@ function block(workload: string, rows: RunRow[], weights: Weights): Block {
   const rate = (stats: PathStats): number | null => (stats.runs === 0 ? null : stats.passed / stats.runs);
   const meshRate = rate(paths.mesh);
   const directRate = rate(paths.direct);
+  const meshLevers: Record<string, number> = {};
+  let meshRequests = 0;
+  for (const row of rows) {
+    if (row.path !== "mesh" || row.meshLedger === undefined) continue;
+    meshRequests += row.meshLedger.requests;
+    for (const [lever, times] of Object.entries(row.meshLedger.levers)) meshLevers[lever] = (meshLevers[lever] ?? 0) + times;
+  }
   return {
     workload,
     weight: weights.byWorkload[workload] ?? null,
@@ -182,6 +272,8 @@ function block(workload: string, rows: RunRow[], weights: Weights): Block {
     meshVsDirect: compare(rows, "direct"),
     meshVsPassthrough: compare(rows, "passthrough"),
     qualityRegression: meshRate !== null && directRate !== null && meshRate < directRate,
+    meshRequests,
+    meshLevers,
   };
 }
 
@@ -202,7 +294,7 @@ function phaseReport(phase: Phase, rows: RunRow[], weights: Weights): PhaseRepor
 export function buildReports(rows: Row[], weights: Weights = workloadWeights()): Report[] {
   const builds = new Map<string, Row[]>();
   for (const row of rows) {
-    const key = `${row.mesh.version}\u0000${row.mesh.build}\u0000${row.mesh.policy ?? "unrecorded"}`;
+    const key = `${row.mesh.version}\u0000${row.mesh.build}\u0000${row.mesh.policy ?? "unrecorded"}\u0000${row.conditions.tokenReminder}\u0000${row.conditions.cacheTag}`;
     builds.set(key, [...(builds.get(key) ?? []), row]);
   }
   return [...builds.values()].map((mine) => {
@@ -223,6 +315,7 @@ export function buildReports(rows: Row[], weights: Weights = workloadWeights()):
     return {
       costBasis: COST_BASIS,
       totalWeight: weights.total,
+      conditions: mine[0]!.conditions,
       mesh: { version: mine[0]!.mesh.version, build: mine[0]!.mesh.build, policy: mine[0]!.mesh.policy ?? "unrecorded", bins: [...new Set(mine.map((row) => row.mesh.bin))] },
       from: times[0] ?? null,
       to: times[times.length - 1] ?? null,
@@ -238,11 +331,25 @@ export function buildReports(rows: Row[], weights: Weights = workloadWeights()):
   });
 }
 
+const CONDITION_NOTE = {
+  tokenReminder: {
+    natural: "Claude Code's token reminder left as each path has it; one settling call at each change of path.",
+    off: "Claude Code's token reminder pinned off on every path (the direct path really carries it).",
+  },
+  tagged: "Each path's content carried its own tag, so no path read a cache another path wrote.",
+  untagged: "Paths were NOT tagged: they shared the provider's cache, so who went first matters.",
+} as const;
+
 const PATH_LABEL: Record<PathName, string> = { direct: "direct", passthrough: "pass-through", mesh: "mesh" };
 const signed = (value: number): string => `${value >= 0 ? "+" : ""}${value.toFixed(1)}%`;
 
 function comparisonLine(label: string, comparison: Comparison): string {
-  if (comparison.pairs === 0 || comparison.medianPercent === null) return `    ${label.padEnd(26)} no pairs yet`;
+  const aside = comparison.setAside === 0 ? "" :
+    `${comparison.setAside} pair${comparison.setAside === 1 ? "" : "s"} set aside, cache state differs ` +
+    `(MESH the warm side in ${comparison.meshWarm}, the cold side in ${comparison.meshCold})`;
+  if (comparison.pairs === 0 || comparison.medianPercent === null) {
+    return `    ${label.padEnd(26)} no like-for-like pairs yet${aside !== "" ? `; ${aside}` : ""}`;
+  }
   const notes = [
     comparison.noise ? "noise" : null,
     comparison.fewPairs ? "too few pairs to call" : null,
@@ -250,24 +357,35 @@ function comparisonLine(label: string, comparison: Comparison): string {
   return (
     `    ${label.padEnd(26)} ${signed(comparison.medianPercent).padStart(7)}   ` +
     `${comparison.pairs} pair${comparison.pairs === 1 ? "" : "s"}, IQR ${signed(comparison.q1!)} to ${signed(comparison.q3!)}` +
-    (notes !== "" ? `   ${notes}` : "")
+    (notes !== "" ? `   ${notes}` : "") +
+    (aside !== "" ? `\n    ${"".padEnd(26)}           ${aside}` : "")
   );
 }
 
+const tokens = (value: number | null): string => (value === null ? "-" : Math.round(value).toLocaleString("en-US"));
+
 function blockLines(item: Block, totalWeight: number): string[] {
-  const lines = [`  ${item.workload}${item.weight !== null ? `   (weight ${item.weight} of ${totalWeight})` : ""}`, `    ${"path".padEnd(14)}${"runs".padStart(5)}${"priced".padStart(8)}${"median cost".padStart(14)}${"passed".padStart(9)}`];
+  const lines = [
+    `  ${item.workload}${item.weight !== null ? `   (weight ${item.weight} of ${totalWeight})` : ""}`,
+    `    ${"path".padEnd(14)}${"runs".padStart(5)}${"priced".padStart(8)}${"median cost".padStart(14)}${"cache read".padStart(12)}${"cache write".padStart(13)}${"passed".padStart(9)}`,
+  ];
   for (const path of ALL_PATHS) {
     const stats = item.paths[path];
     if (stats.runs === 0) continue;
     lines.push(
       `    ${PATH_LABEL[path].padEnd(14)}${String(stats.runs).padStart(5)}${String(stats.samples).padStart(8)}` +
       `${(stats.medianUsd === null ? "-" : `$${stats.medianUsd.toFixed(5)}`).padStart(14)}` +
+      `${tokens(stats.medianCacheRead).padStart(12)}${tokens(stats.medianCacheWrite).padStart(13)}` +
       `${`${stats.passed}/${stats.runs}`.padStart(9)}` +
       (stats.errors > 0 ? `   (${stats.errors} did not complete)` : ""),
     );
   }
   if (item.paths.mesh.runs > 0 && item.paths.direct.runs > 0) lines.push(comparisonLine("mesh against direct", item.meshVsDirect));
   if (item.paths.mesh.runs > 0 && item.paths.passthrough.runs > 0) lines.push(comparisonLine("mesh against pass-through", item.meshVsPassthrough));
+  if (item.meshRequests > 0) {
+    const acted = Object.entries(item.meshLevers).sort((left, right) => right[1] - left[1]).map(([lever, times]) => `${lever} on ${times}`).join(", ");
+    lines.push(`    MESH levers that acted     ${acted !== "" ? acted : "none"}, of ${item.meshRequests} request${item.meshRequests === 1 ? "" : "s"} (from MESH's ledger)`);
+  }
   if (item.qualityRegression) {
     lines.push(`    !!! QUALITY REGRESSION: MESH passed ${item.paths.mesh.passed}/${item.paths.mesh.runs}, direct ${item.paths.direct.passed}/${item.paths.direct.runs}. Whatever it saved, this is a failure.`);
   }
@@ -293,12 +411,18 @@ export function renderReport(report: Report): string {
     `  Runs         ${report.runs} in ${report.rounds} round${report.rounds === 1 ? "" : "s"}, ${day(report.from)} to ${day(report.to)}` +
       (report.limitStops > 0 ? `, ${report.limitStops} usage-limit stop${report.limitStops === 1 ? "" : "s"} (not counted as failures)` : ""),
     `  Models       ${report.models.join(", ") || "-"}   Claude Code ${report.claudeVersions.join(", ") || "-"}`,
+    `  Client       ${CONDITION_NOTE.tokenReminder[report.conditions.tokenReminder]}`,
+    `               ${report.conditions.cacheTag ? CONDITION_NOTE.tagged : CONDITION_NOTE.untagged}`,
     "  Percentages are the median of paired differences within a round (same task, same phase).",
     "  Negative means MESH is cheaper. \"noise\" means the interquartile range straddles zero.",
+    "  Cache read and write are median tokens a run. A pair is set aside, not counted, when one run wrote",
+    "  to the cache what the other read from it: that difference is cache state, not a saving.",
     "  A workload's weight is its share of the task registry; by default a round draws tasks in proportion to it.",
     "",
-    ...phaseLines(report.repeat, "REPEAT phase: the second of two back-to-back runs, cache warm. Read this one.", report.totalWeight),
-    ...phaseLines(report.first, "FIRST phase: the first run in a fresh working folder. Depends on what was cached before it.", report.totalWeight),
+    ...phaseLines(report.repeat, "REPEAT phase: the second of two back-to-back runs, reading the cache its first run wrote. Read this one.", report.totalWeight),
+    ...phaseLines(report.first, report.conditions.cacheTag
+      ? "FIRST phase: the first run on a path, cache cold for the task's own content."
+      : "FIRST phase: the first run in a fresh working folder. Depends on what was cached before it.", report.totalWeight),
   ];
   if (report.flags.length > 0) {
     lines.push("FLAGS", "");
@@ -310,9 +434,13 @@ export function renderReport(report: Report): string {
   return lines.join("\n");
 }
 
-export function renderReports(reports: Report[], file: string): string {
-  if (reports.length === 0) return `No runs recorded in ${file} for that selection.\n`;
-  return reports.map(renderReport).join("\n");
+const olderNote = (older: number): string => older === 0 ? "" :
+  `${older} earlier row${older === 1 ? "" : "s"} in the file ${older === 1 ? "was" : "were"} not read: recorded before resumed sessions were counted correctly ` +
+  "and before paths stopped sharing a cache.\n";
+
+export function renderReports(reports: Report[], file: string, older = 0): string {
+  if (reports.length === 0) return `No runs recorded in ${file} for that selection.\n${olderNote(older)}`;
+  return reports.map(renderReport).join("\n") + (older > 0 ? `\n${olderNote(older)}` : "");
 }
 
 export const REPORT_USAGE = `Usage: corepack pnpm sandbox:report [options]
@@ -347,6 +475,7 @@ export function parseReportArgs(argv: string[]): ReportOptions {
 /** The report for a runs file, as text or JSON. */
 export function reportText(outDir: string, filter: ReportFilter, json: boolean): string {
   const file = join(outDir, "runs.jsonl");
-  const reports = buildReports(filterRows(readRows(file), filter));
-  return json ? `${JSON.stringify({ file, reports }, null, 2)}\n` : renderReports(reports, file);
+  const { rows, older } = readRunsFile(file);
+  const reports = buildReports(filterRows(rows, filter));
+  return json ? `${JSON.stringify({ file, olderRowsNotRead: older, reports }, null, 2)}\n` : renderReports(reports, file, older);
 }

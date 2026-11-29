@@ -3,12 +3,16 @@
  * A stand-in for a company's operations MCP server, for the sandbox's
  * tool-heavy task. Dependency-free: newline-delimited JSON-RPC 2.0 on stdio.
  *
- *   node ops-mcp-server.mjs --data <ops-data.json> --log <tool-calls.jsonl>
+ *   node ops-mcp-server.mjs --data <ops-data.json> --log <tool-calls.jsonl> [--tag <text>]
  *
  * It offers about thirty tools with the long descriptions and schemas a real
  * server of this kind carries; a task needs two or three of them. It holds no
  * logic of its own: answers are looked up in the data file the task wrote, and
  * every call is appended to the log file for the grader to read.
+ *
+ * `--tag` puts a line of text into every tool description. The sandbox passes
+ * a different one for each path and round, so the tool definitions (the very
+ * front of what the provider caches) are never shared between paths.
  *
  *   node ops-mcp-server.mjs --list     print the tool definitions as JSON
  */
@@ -194,9 +198,10 @@ const SPECS = [
     { system: choice("Limit the answer to one system.", ["website", "app", "payments", "tracking"]) }, []],
 ];
 
+const TAG = argument("--tag");
 const TOOLS = SPECS.map(([name, what, when, whenNot, returns, properties, required]) => ({
   name,
-  description: `${what}\n\nWhen to use: ${when}\nWhen not to use: ${whenNot}\nReturns: ${returns}\n\n${CONVENTIONS}`,
+  description: `${TAG ? `Session tag: ${TAG}.\n\n` : ""}${what}\n\nWhen to use: ${when}\nWhen not to use: ${whenNot}\nReturns: ${returns}\n\n${CONVENTIONS}`,
   inputSchema: { type: "object", properties, required, additionalProperties: false },
 }));
 

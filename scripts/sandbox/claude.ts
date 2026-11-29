@@ -19,8 +19,8 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { join } from "node:path";
 import { cleanEnv } from "../lib/claude-harness.js";
-import type { ModelUsage, Step } from "./types.js";
-import { detectLimit, parseClaudeOutput, stepUsage, type Pricer } from "./usage.js";
+import type { Step, TokenClasses } from "./types.js";
+import { callTotal, detectLimit, parseClaudeOutput, reportedTokens } from "./usage.js";
 
 const DEFAULT_STEP_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -37,13 +37,28 @@ export type StepCall = {
   resume: string | null;
   /** False when no later step resumes this session, so it need not be written to disk. */
   persistSession: boolean;
+  /**
+   * A line that goes at the head of the task's own content, different for each
+   * path and round and the same for a path's first and repeat run. It keeps
+   * the provider's prompt cache from being shared between paths: each path
+   * writes its own entries on its first run and reads only those on its repeat.
+   */
+  tag?: string;
 };
+
+/** The line a tag becomes. A fixed number of common words, so it is the same size on every path. */
+export const tagLine = (tag: string): string => `Session tag: ${tag}.`;
 
 export function claudeArgs(call: StepCall): string[] {
   const { step } = call;
   const args = ["-p", "--model", call.model, "--output-format", "json", "--strict-mcp-config", "--setting-sources", "", "--max-turns", String(step.maxTurns)];
-  if (step.system.mode === "replace") args.push("--system-prompt", step.system.text);
-  if (step.system.mode === "append") args.push("--append-system-prompt", step.system.text);
+  const tag = call.tag === undefined ? null : tagLine(call.tag);
+  // The tag leads the task's own system prompt. Claude Code's own prompt cannot
+  // be led by anything, so there the tag is appended to it: the prompt's cache
+  // entry is still the path's own, though the tools ahead of it stay shared.
+  if (step.system.mode === "replace") args.push("--system-prompt", tag === null ? step.system.text : `${tag}\n\n${step.system.text}`);
+  if (step.system.mode === "append") args.push("--append-system-prompt", tag === null ? step.system.text : `${tag}\n\n${step.system.text}`);
+  if (step.system.mode === "default" && tag !== null) args.push("--append-system-prompt", tag);
   if (step.tools === "none") args.push("--tools", "");
   else if (step.tools !== "default") args.push("--tools", step.tools.join(","));
   if (step.permissionMode !== undefined) args.push("--permission-mode", step.permissionMode);
@@ -60,41 +75,76 @@ export function claudeArgs(call: StepCall): string[] {
  * and real-bill's tool-search setting); a step's own choices then apply to
  * every path alike, so they never differ between the paths being compared.
  */
-export function claudeEnv(step: Step, pathEnv: Record<string, string>): Record<string, string> {
+export function claudeEnv(step: Step, pathEnv: Record<string, string>, pinReminderOff = false): Record<string, string> {
   const extra: Record<string, string> = { ...pathEnv };
+  // Claude Code 2.1.330 puts a "<total_tokens>N tokens left</total_tokens>"
+  // reminder near the top of the first message when talking to Anthropic
+  // directly and leaves it out behind a proxy. Which of the two a session does
+  // is decided by state the PREVIOUS session left on disk, so the first session
+  // after a change of path sends the other path's bytes. The reminder sits
+  // ahead of the task's content, so that one session can neither read nor seed
+  // the cache its path's other sessions use. By default the runner deals with
+  // this by settling each path before measuring on it (see SETTLE_STEP). This
+  // is the other way: the documented override, which removes the reminder on
+  // every path, including the direct one where real sessions carry it.
+  if (pinReminderOff) extra.CLAUDE_CODE_TOTAL_TOKENS_REMINDER = "off";
   if (step.thinking === "off") extra.MAX_THINKING_TOKENS = "0";
   if (step.toolSearch === "off") extra.ENABLE_TOOL_SEARCH = "false";
   return cleanEnv(extra);
 }
 
+/**
+ * `tokens` is what the CLI reported, which on a resumed session is the whole
+ * session so far; `callTokens` is what the call says it used itself. The
+ * runner turns the two into this call's own usage (see `ownTokens`).
+ */
 export type StepOutcome =
-  | { kind: "ok"; reply: string; sessionId: string | null; usage: Record<string, ModelUsage>; turns: number }
+  | { kind: "ok"; reply: string; sessionId: string | null; tokens: Record<string, TokenClasses>; callTokens: number; turns: number }
   | { kind: "limit"; message: string }
-  | { kind: "error"; error: string; usage: Record<string, ModelUsage>; turns: number };
+  | { kind: "error"; error: string; tokens: Record<string, TokenClasses>; callTokens: number; turns: number };
 
 /** Turn what the CLI printed into an outcome. Split out so it can be tested without a process. */
-export function readOutcome(stdout: string, stderr: string, timedOut: boolean, price?: Pricer): StepOutcome {
+export function readOutcome(stdout: string, stderr: string, timedOut: boolean): StepOutcome {
   const parsed = parseClaudeOutput(stdout);
   const limit = detectLimit(parsed);
   if (limit !== null) return { kind: "limit", message: limit };
   if (parsed === null) {
     const said = (stderr || stdout || "no output").trim().slice(0, 300);
-    return { kind: "error", error: timedOut ? `timed out: ${said}` : said, usage: {}, turns: 0 };
+    return { kind: "error", error: timedOut ? `timed out: ${said}` : said, tokens: {}, callTokens: 0, turns: 0 };
   }
-  const usage = stepUsage(parsed, price);
+  const tokens = reportedTokens(parsed);
+  const callTokens = callTotal(parsed);
   const turns = typeof parsed.num_turns === "number" ? parsed.num_turns : 0;
   if (parsed.is_error !== false) {
     const why = typeof parsed.result === "string" && parsed.result !== "" ? parsed.result : String(parsed.subtype ?? "the CLI reported an error");
-    return { kind: "error", error: why.slice(0, 300), usage, turns };
+    return { kind: "error", error: why.slice(0, 300), tokens, callTokens, turns };
   }
   return {
     kind: "ok",
     reply: typeof parsed.result === "string" ? parsed.result : "",
     sessionId: typeof parsed.session_id === "string" ? parsed.session_id : null,
-    usage,
+    tokens,
+    callTokens,
     turns,
   };
 }
+
+/**
+ * A throwaway call made when the runner changes path, before anything is
+ * measured there. Claude Code decides some of what it sends (the token
+ * reminder above) from state its previous session saved, so the first session
+ * on a new path still behaves as on the old one. This call is that first
+ * session; the task's own runs then all see the path's settled behaviour. It
+ * is about 500 tokens on the default model and is not recorded as a run.
+ */
+export const SETTLE_STEP: Step = {
+  prompt: "Reply with the single word: ready",
+  system: { mode: "replace", text: "You reply with one word." },
+  tools: "none",
+  maxTurns: 1,
+  session: "fresh",
+  thinking: "off",
+};
 
 /** Kill a child started detached, and everything it started (an MCP server, say). */
 export function killGroup(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM"): void {
@@ -111,13 +161,13 @@ export function runStep(
   call: StepCall,
   pathEnv: Record<string, string>,
   live: Set<ChildProcess>,
-  price?: Pricer,
+  pinReminderOff = false,
 ): Promise<StepOutcome> {
   return new Promise((done) => {
     const { command, args } = claudeCommand(claude, claudeArgs(call));
     const child = spawn(command, args, {
       cwd: call.workdir,
-      env: claudeEnv(call.step, pathEnv),
+      env: claudeEnv(call.step, pathEnv, pinReminderOff),
       stdio: ["pipe", "pipe", "pipe"],
       detached: true, // its own process group: killable with its children, and only them
     });
@@ -135,7 +185,7 @@ export function runStep(
     const finish = (extraError?: string): void => {
       clearTimeout(timer);
       live.delete(child);
-      done(readOutcome(stdout, extraError ?? stderr, timedOut, price));
+      done(readOutcome(stdout, extraError ?? stderr, timedOut));
     };
     child.on("error", (error) => finish(error.message));
     child.on("close", () => finish());

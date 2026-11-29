@@ -10,23 +10,31 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { REPO } from "../lib/claude-harness.js";
-import { claudeArgs, claudeEnv, readOutcome } from "./claude.js";
+import http from "node:http";
+import zlib from "node:zlib";
+import { REPO, freePort, startPassThrough, type Exchange } from "../lib/claude-harness.js";
+import { captureTo, digestRequest, redactBody, redactHeaders, redactText, responseText, usageFromResponse } from "./capture.js";
+import { captureDiff, firstDifference, readSessions } from "./capture-diff.js";
+import { SETTLE_STEP, claudeArgs, claudeEnv, readOutcome, tagLine } from "./claude.js";
+import { readLedger } from "./mesh.js";
 import { random, rng } from "./fixtures.js";
-import { buildReports, compare, filterRows, median, quantile, readRows, renderReport, reportText } from "./report.js";
+import { buildReports, cacheStateDiffers, compare, filterRows, median, quantile, readRows, readRunsFile, renderReport, reportText } from "./report.js";
 import {
-  Cleanup, HourlyBudget, defaultOptions, parseRunnerArgs, removeSessionFolders, rotate, runSandbox,
+  Cleanup, HourlyBudget, defaultOptions, newTag, parseRunnerArgs, removeSessionFolders, rotate, runSandbox,
   type RunnerDeps, type RunnerOptions,
 } from "./runner.js";
 import { CLASSIFY_INSTRUCTIONS, batchClassify, classifyItems, labelOf } from "./tasks/batch-classify.js";
 import { CODING_BUGS, codingFiles, codingFix, codingFixes } from "./tasks/coding-fix.js";
-import { containsAnswer, docFixture, docQa } from "./tasks/doc-qa.js";
-import { TASKS, drawTasks, selectTasks, workloadWeights } from "./tasks/index.js";
+import { SMALL, containsAnswer, docFixture, docQa, docQaSmall } from "./tasks/doc-qa.js";
+import { TASKS, drawTasks, selectTasks, weightedTasks, workloadWeights } from "./tasks/index.js";
 import { LEAN_ANSWER, leanControl } from "./tasks/lean-control.js";
 import { supportChat, supportFacts, supportTurns } from "./tasks/support-chat.js";
 import { opsFixture, readToolCalls, toolHeavy } from "./tasks/tool-heavy.js";
 import type { LimitRow, MeshIdentity, ModelUsage, PathName, Phase, Row, RunRow, Task } from "./types.js";
-import { addUsage, detectLimit, limitWaitMs, parseClaudeOutput, parseReset, publishedPrice, stepUsage, totalCost, THIRTY_MINUTES_MS } from "./usage.js";
+import {
+  addUsage, callTotal, detectLimit, limitWaitMs, ownTokens, parseClaudeOutput, parseReset, priceTokens, publishedPrice, reportedTokens,
+  stepUsage, totalCost, THIRTY_MINUTES_MS,
+} from "./usage.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const STUB = join(HERE, "test", "stub-claude.mjs");
@@ -90,11 +98,16 @@ describe("fixtures are a pure function of their seed", () => {
     expect(docQa.steps).toHaveLength(4);
   });
 
-  it("registers six tasks with distinct ids and workloads, each with its weight", () => {
+  it("registers six weighted tasks with distinct ids and workloads, and a zero-weight probe", () => {
     expect(Object.fromEntries(TASKS.map((task) => [task.id, task.weight]))).toEqual({
-      "coding-fix": 25, "doc-qa": 12, "support-chat": 10, "tool-heavy": 12, "batch-classify": 6, "lean-control": 6,
+      "coding-fix": 25, "doc-qa": 12, "support-chat": 10, "tool-heavy": 12, "batch-classify": 6, "lean-control": 6, "doc-qa-small": 0,
     });
-    expect(new Set(TASKS.map((task) => task.workload)).size).toBe(6);
+    expect(new Set(TASKS.map((task) => task.workload)).size).toBe(7);
+    expect(weightedTasks().map((task) => task.id)).not.toContain("doc-qa-small");
+    // The probe is the smallest document the default model caches (4,096 tokens), with one resumed step.
+    expect(docFixture(undefined, SMALL).document.length / 4).toBeGreaterThan(4_500);
+    expect(docFixture(undefined, SMALL).document.length / 4).toBeLessThan(8_000);
+    expect(docQaSmall.steps.map((step) => step.session)).toEqual(["fresh", "resume"]);
     expect(workloadWeights()).toMatchObject({ total: 71, byWorkload: { "coding agent": 25, "already lean": 6 } });
     expect(() => selectTasks(["nope"])).toThrow(/No task is called nope/);
   });
@@ -412,6 +425,10 @@ describe("the claude call", () => {
     expect(direct.ENABLE_TOOL_SEARCH).toBe("false");
     expect(proxied.ENABLE_TOOL_SEARCH).toBe("false");
     expect(direct.MAX_THINKING_TOKENS).toBe("0");
+    // The token reminder is left alone unless the run pins it off, and then it is off on every path.
+    expect(direct.CLAUDE_CODE_TOTAL_TOKENS_REMINDER).toBeUndefined();
+    expect(claudeEnv(toolHeavy.steps[0]!, {}, true).CLAUDE_CODE_TOTAL_TOKENS_REMINDER).toBe("off");
+    expect(claudeEnv(codingFix.steps[0]!, { ANTHROPIC_BASE_URL: "http://127.0.0.1:1" }, true).CLAUDE_CODE_TOTAL_TOKENS_REMINDER).toBe("off");
     expect(claudeEnv(codingFix.steps[0]!, { ENABLE_TOOL_SEARCH: "true" })).toMatchObject({ ENABLE_TOOL_SEARCH: "true" });
     expect(claudeEnv(codingFix.steps[0]!, {}).MAX_THINKING_TOKENS).toBeUndefined();
     expect(process.env.ANTHROPIC_BASE_URL).not.toBe("http://127.0.0.1:1");
@@ -420,8 +437,8 @@ describe("the claude call", () => {
   it("reads errors that are not the limit as errors, keeping what was billed", () => {
     expect(readOutcome("", "claude: command not found", false)).toMatchObject({ kind: "error", error: "claude: command not found" });
     expect(readOutcome("", "", true)).toMatchObject({ kind: "error", error: "timed out: no output" });
-    const maxTurns = readOutcome(JSON.stringify(stepJson({ m: { inputTokens: 9, outputTokens: 1 } }, { is_error: true, subtype: "error_max_turns", result: "", num_turns: 3 })), "", false, () => 1);
-    expect(maxTurns).toMatchObject({ kind: "error", error: "error_max_turns", turns: 3, usage: { m: { input: 9, usd: 1 } } });
+    const maxTurns = readOutcome(JSON.stringify(stepJson({ m: { inputTokens: 9, outputTokens: 1 } }, { is_error: true, subtype: "error_max_turns", result: "", num_turns: 3 })), "", false);
+    expect(maxTurns).toMatchObject({ kind: "error", error: "error_max_turns", turns: 3, tokens: { m: { input: 9, output: 1 } } });
   });
 });
 
@@ -431,8 +448,8 @@ const MESH: MeshIdentity = { version: "0.2.6", build: "checkout@abc1234", bin: "
 
 function row(over: Partial<RunRow> & { path: PathName; round: string; costUsd: number | null }): RunRow {
   return {
-    schema: 1, kind: "run", at: "2026-11-29T10:00:00.000Z", draw: 1, task: "t", workload: "w", phase: "repeat" as Phase, model: "claude-haiku-4-5",
-    claudeVersion: "2.1.330", mesh: MESH, usage: { "claude-haiku-4-5": { input: 1, output: 1, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, usd: over.costUsd } },
+    schema: 2, kind: "run", at: "2026-11-29T10:00:00.000Z", draw: 1, task: "t", workload: "w", phase: "repeat" as Phase, model: "claude-haiku-4-5",
+    claudeVersion: "2.1.330", mesh: MESH, conditions: { tokenReminder: "natural", cacheTag: true }, usage: { "claude-haiku-4-5": { input: 1, output: 1, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, usd: over.costUsd } },
     turns: 1, durationMs: 1000, pass: true, detail: "ok", error: null, ...over,
   };
 }
@@ -516,7 +533,7 @@ describe("report maths", () => {
     expect(renderReport(report!)).toContain("already lean   (weight 6 of 71)");
     expect(buildReports(rows, { byWorkload: { "coding agent": 3 }, total: 4 })[0]!.repeat.workloads.map((item) => item.weight)).toEqual([null, 3]);
     const coding = report!.repeat.workloads[1]!;
-    expect(coding.paths.direct).toEqual({ samples: 2, medianUsd: 2, runs: 2, passed: 2, errors: 0 });
+    expect(coding.paths.direct).toEqual({ samples: 2, medianUsd: 2, runs: 2, passed: 2, errors: 0, medianCacheRead: 0, medianCacheWrite: 0 });
     expect(coding.paths.mesh.medianUsd).toBeCloseTo(1.8, 9);
     expect(coding.meshVsDirect.medianPercent).toBeCloseTo(-10, 9);
     expect(report!.repeat.overall.meshVsDirect.pairs).toBe(3);
@@ -553,8 +570,8 @@ describe("report maths", () => {
 
   it("states the cost basis, the build and the date range, and leaves limit rows out of the pass rate", () => {
     const limit: LimitRow = {
-      schema: 1, kind: "limit", at: "2026-11-29T12:00:00.000Z", round: "r2", draw: 1, task: "t", workload: "w", path: "mesh", phase: "first",
-      model: "claude-haiku-4-5", claudeVersion: "2.1.330", mesh: MESH, message: LIMIT_TEXT, resetsAt: "2026-11-30T01:00:00.000Z",
+      schema: 2, kind: "limit", at: "2026-11-29T12:00:00.000Z", round: "r2", draw: 1, task: "t", workload: "w", path: "mesh", phase: "first",
+      model: "claude-haiku-4-5", claudeVersion: "2.1.330", mesh: MESH, conditions: { tokenReminder: "natural", cacheTag: true }, message: LIMIT_TEXT, resetsAt: "2026-11-30T01:00:00.000Z",
     };
     const rows: Row[] = [...round("r1", 1, -1, { at: "2026-11-28T09:00:00.000Z" }), limit];
     const [report] = buildReports(rows);
@@ -656,7 +673,8 @@ describe("runner pieces", () => {
 
 type StubCall = {
   n: number; argv: string[]; options: Record<string, any>; flags: string[]; cwd: string; prompt: string;
-  env: { ANTHROPIC_BASE_URL: string | null; ENABLE_TOOL_SEARCH: string | null; MAX_THINKING_TOKENS: string | null }; envKeys: string[];
+  env: { ANTHROPIC_BASE_URL: string | null; ENABLE_TOOL_SEARCH: string | null; MAX_THINKING_TOKENS: string | null; CLAUDE_CODE_TOTAL_TOKENS_REMINDER: string | null };
+  envKeys: string[];
 };
 
 /** A private copy of the stub with its plan beside it. */
@@ -682,7 +700,9 @@ const fakeDeps = (extra: Partial<RunnerDeps> = {}): Partial<RunnerDeps> => ({
   ...extra,
 });
 
-const options = (claude: string, over: Partial<RunnerOptions>): RunnerOptions => ({ ...defaultOptions(), claude, out: join(scratch, "out"), ...over });
+/** The token reminder pinned off unless a test says otherwise, so no settling calls are mixed into the counts. */
+const options = (claude: string, over: Partial<RunnerOptions>): RunnerOptions =>
+  ({ ...defaultOptions(), claude, out: join(scratch, "out"), tokenReminder: "off", ...over });
 
 /** What a correct agent would say and do, for the tasks the end-to-end run uses. */
 function goodPlan(): Record<string, unknown> {
@@ -707,7 +727,8 @@ describe("weighted rounds", () => {
     const counts = new Map<string, number>();
     for (const task of drawTasks(TASKS, draws, rng(20261129))) counts.set(task.id, (counts.get(task.id) ?? 0) + 1);
     const total = TASKS.reduce((sum, task) => sum + task.weight, 0);
-    for (const task of TASKS) {
+    expect(counts.has("doc-qa-small")).toBe(false); // weight zero: never drawn
+    for (const task of weightedTasks()) {
       const expected = (task.weight / total) * draws;
       // Within 5% of its share: 25 of 71 for the coding task, 6 of 71 for the lean one.
       expect(Math.abs(counts.get(task.id)! - expected) / expected).toBeLessThan(0.05);
@@ -786,10 +807,10 @@ describe("the runner, end to end against a stub claude", () => {
     // Exactly the fields the record is meant to have, and nothing about the machine.
     for (const written of rows) {
       expect(Object.keys(written).sort()).toEqual([
-        "at", "claudeVersion", "costUsd", "detail", "draw", "durationMs", "error", "kind", "mesh", "model", "pass",
+        "at", "claudeVersion", "conditions", "costUsd", "detail", "draw", "durationMs", "error", "kind", "mesh", "model", "pass",
         "path", "phase", "round", "schema", "task", "turns", "usage", "workload",
       ]);
-      expect(written).toMatchObject({ kind: "run", pass: true, error: null, model: "claude-haiku-4-5", claudeVersion: "0.0.0-stub", mesh: MESH });
+      expect(written).toMatchObject({ kind: "run", schema: 2, pass: true, error: null, model: "claude-haiku-4-5", claudeVersion: "0.0.0-stub", mesh: MESH, conditions: { tokenReminder: "off", cacheTag: true } });
       expect(written.costUsd).toBeGreaterThan(0);
       expect(JSON.stringify(written)).not.toContain(root);
     }
@@ -807,9 +828,16 @@ describe("the runner, end to end against a stub claude", () => {
     expect(order(rounds[1]!)).toEqual(["passthrough", "mesh", "direct"]);
 
     // Usage is summed over every step: seven turns of chat, five output tokens each.
+    // The stub, like the real CLI, reports a resumed session's running totals,
+    // so adding its reports up would give 5+10+...+35 = 140, not 35.
     const chat = rows.find((written) => written.task === "support-chat")!;
     expect(chat.turns).toBe(7);
     expect(chat.usage["claude-haiku-4-5"]!.output).toBe(35);
+    const turns = supportTurns();
+    const tokensOf = (text: string): number => Math.ceil(text.length / 4);
+    // Each turn is written to the cache once, and each later turn reads all the earlier ones.
+    expect(chat.usage["claude-haiku-4-5"]!.cacheWrite5m + chat.usage["claude-haiku-4-5"]!.cacheWrite1h).toBe(turns.reduce((sum, turn) => sum + tokensOf(turn), 0));
+    expect(chat.usage["claude-haiku-4-5"]!.cacheRead).toBe(turns.reduce((sum, _turn, index) => sum + tokensOf(turns.slice(0, index).join("")), 0));
     expect(chat.usage["claude-haiku-4-5"]!.cacheRead).toBeGreaterThan(0);
     expect(chat.usage["claude-haiku-4-5"]!.cacheWrite1h).toBeGreaterThan(0);
     expect(chat.usage["claude-haiku-4-5"]!.cacheWrite5m).toBeGreaterThan(0);
@@ -850,6 +878,20 @@ describe("the runner, end to end against a stub claude", () => {
     expect(chain.slice(1).every((call) => call.options["--resume"] === `stub-session-${chain[0]!.n}`)).toBe(true);
     expect(chain.every((call) => typeof call.options["--system-prompt"] === "string" && call.options["--tools"] === "")).toBe(true);
     expect(coding(made)[0]!.options["--system-prompt"]).toBeUndefined();
+
+    // Each path's content carries its own tag, the same for its first and repeat run and for every
+    // step, and different from every other path's and round's: no path can read another's cache.
+    const tagOf = (call: StubCall): string => /^Session tag: ([a-z ]+)\./.exec(call.options["--system-prompt"] ?? call.options["--append-system-prompt"] ?? "")?.[1] ?? "";
+    expect(made.every((call) => tagOf(call).split(" ").length === 6)).toBe(true);
+    const byFolder = new Map<string, Set<string>>();
+    for (const call of made) byFolder.set(call.cwd, (byFolder.get(call.cwd) ?? new Set()).add(tagOf(call)));
+    expect(byFolder.size).toBe(18); // 3 tasks x 3 paths x 2 rounds, each folder holding a first and a repeat run
+    expect([...byFolder.values()].every((tags) => tags.size === 1)).toBe(true);
+    expect(new Set([...byFolder.values()].map((tags) => [...tags][0])).size).toBe(18);
+    // Claude Code's own prompt cannot be led by a tag, so there it is appended.
+    expect(coding(made)[0]!.options["--append-system-prompt"]).toBe(tagLine(tagOf(coding(made)[0]!)));
+    // Pinned off in this run, so every call carries the override.
+    expect(made.every((call) => call.env.CLAUDE_CODE_TOTAL_TOKENS_REMINDER === "off")).toBe(true);
     // The coding task is one session too: investigate, fix, verify.
     const firstCoding = made.findIndex((call) => call.prompt.startsWith("Some tests in this repository fail"));
     expect(made.slice(firstCoding + 1, firstCoding + 3).map((call) => call.options["--resume"])).toEqual(Array(2).fill(`stub-session-${made[firstCoding]!.n}`));
@@ -872,7 +914,7 @@ describe("the runner, end to end against a stub claude", () => {
     const made = calls();
     expect(made).toHaveLength(10);
     expect(made.every((call) => call.options["--resume"] === undefined && call.flags.includes("--no-session-persistence"))).toBe(true);
-    expect(made.every((call) => call.options["--system-prompt"] === CLASSIFY_INSTRUCTIONS)).toBe(true);
+    expect(made.every((call) => /^Session tag: [a-z ]+\.\n\n/.test(call.options["--system-prompt"]) && call.options["--system-prompt"].endsWith(CLASSIFY_INSTRUCTIONS))).toBe(true);
     expect((readRows(join(scratch, "out", "runs.jsonl")) as RunRow[]).map((written) => [written.pass, written.turns])).toEqual([[true, 5], [true, 5]]);
 
     // The same run with one label answered wrongly is a graded failure, not an error.
@@ -981,6 +1023,428 @@ describe("the runner, end to end against a stub claude", () => {
   }, 60_000);
 });
 
+// ------------------------------------------- resumed sessions and totals
+
+describe("a resumed call reports the session's running totals", () => {
+  const t = (input: number, output: number, cacheRead = 0, cacheWrite5m = 0, cacheWrite1h = 0) => ({ input, output, cacheRead, cacheWrite5m, cacheWrite1h });
+
+  it("keeps only the call's own tokens when the report is cumulative", () => {
+    const afterOne = { m: t(10, 5, 0, 0, 100) };
+    // Call two used 10 in, 5 out, read 100 and wrote 10: 125 tokens. The CLI reports one plus two.
+    const afterTwo = { m: t(20, 10, 100, 0, 110) };
+    expect(ownTokens(afterTwo, afterOne, 125)).toEqual({ m: t(10, 5, 100, 0, 10) });
+    // A fresh session has nothing before it.
+    expect(ownTokens(afterOne, null, 115)).toBe(afterOne);
+  });
+
+  it("leaves a per-call report alone", () => {
+    const afterOne = { m: t(10, 5, 0, 0, 100) };
+    const callTwo = { m: t(10, 5, 100, 0, 10) }; // 125 tokens, and the call itself says 125
+    expect(ownTokens(callTwo, afterOne, 125)).toBe(callTwo);
+  });
+
+  it("handles a model that joins or sits out, and a call that does not say what it used", () => {
+    const afterOne = { m: t(10, 5, 0, 0, 100) };
+    // No top-level usage: cumulative if nothing went down. The main model did nothing new; a side model appeared.
+    expect(ownTokens({ m: t(10, 5, 0, 0, 100), side: t(7, 2) }, afterOne, 0)).toEqual({ side: t(7, 2) });
+    // Something went down, so it cannot be a running total.
+    const lower = { m: t(4, 5, 0, 0, 100) };
+    expect(ownTokens(lower, afterOne, 0)).toBe(lower);
+  });
+
+  it("reads both figures from the CLI's JSON", () => {
+    const parsed = stepJson(
+      { m: { inputTokens: 20, outputTokens: 10, cacheReadInputTokens: 100, cacheCreationInputTokens: 110, cacheCreationEphemeral5mInputTokens: 0, cacheCreationEphemeral1hInputTokens: 110 } },
+      { usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 10 } },
+    );
+    expect(callTotal(parsed)).toBe(125);
+    expect(reportedTokens(parsed)).toEqual({ m: t(20, 10, 100, 0, 110) });
+    expect(priceTokens({ m: t(1, 1) }, () => 3)).toEqual({ m: { ...t(1, 1), usd: 3 } });
+    const outcome = readOutcome(JSON.stringify(parsed), "", false);
+    expect(outcome).toMatchObject({ kind: "ok", callTokens: 125, tokens: { m: { input: 20 } } });
+  });
+});
+
+// ---------------------------------------------------------------- capture
+
+const REMINDER = "<system-reminder>\n<total_tokens>15000000 tokens left</total_tokens>\n</system-reminder>";
+
+/** A request body shaped as Claude Code shapes it, with or without the token reminder. */
+function requestBody(withReminder: boolean, prompt = "What is the capital city of Australia?"): Record<string, unknown> {
+  return {
+    model: "claude-haiku-4-5",
+    max_tokens: 32000,
+    stream: true,
+    metadata: { user_id: "user_abc_account_1234" },
+    system: [
+      { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.330.ec7; cc_entrypoint=sdk-cli;" },
+      { type: "text", text: "You are a Claude agent.", cache_control: { type: "ephemeral", ttl: "1h" } },
+      { type: "text", text: "You answer briefly.", cache_control: { type: "ephemeral", ttl: "1h" } },
+    ],
+    tools: [{ name: "lookup", description: "Look something up.", input_schema: { type: "object" } }],
+    messages: [{
+      role: "user",
+      content: [
+        { type: "text", text: "<system-reminder>\n# Environment\n - Primary working directory: /home/someone/work\n</system-reminder>" },
+        { type: "text", text: "<system-reminder>\nYou are powered by the model named Haiku 4.5.\n</system-reminder>" },
+        ...(withReminder ? [{ type: "text", text: REMINDER }] : []),
+        { type: "text", text: "<system-reminder>\nThe user's email address is someone@example.com.\n</system-reminder>" },
+        { type: "text", text: prompt, cache_control: { type: "ephemeral", ttl: "1h" } },
+      ],
+    }],
+  };
+}
+
+const exchange = (body: Record<string, unknown>, session: string, response = ""): Exchange => ({
+  method: "POST", url: "/v1/messages?beta=true",
+  headers: { authorization: "Bearer sk-live-secret", "x-claude-code-session-id": session, "content-type": "application/json" },
+  body: Buffer.from(JSON.stringify(body)), status: 200, responseHeaders: {}, response: Buffer.from(response),
+});
+
+describe("capture", () => {
+  it("never writes a credential, the account email, the user id or the home folder", () => {
+    expect(redactHeaders({ authorization: "Bearer abc", "x-api-key": "sk-1", cookie: "a=b", "anthropic-beta": "x", "x-claude-code-session-id": "s1" }))
+      .toEqual({ authorization: "[redacted]", "x-api-key": "[redacted]", cookie: "[redacted]", "anthropic-beta": "x", "x-claude-code-session-id": "s1" });
+    const who = { home: "/Users/pat", user: "pat" };
+    expect(redactText("mail pat.smith+x@example.co.uk from /Users/pat/work", who)).toBe("mail [email] from [home]/work");
+    expect(redactBody({ metadata: { user_id: "u-1" }, messages: [{ content: [{ text: "I am a@b.io" }] }], n: 3 }, who))
+      .toEqual({ metadata: { user_id: "[redacted]" }, messages: [{ content: [{ text: "I am [email]" }] }], n: 3 });
+  });
+
+  it("hashes every unit that can sit before a cache mark, and notes the marks", () => {
+    const digest = digestRequest(requestBody(true));
+    expect(digest.system.map((unit) => unit.cacheControl)).toEqual([null, "ephemeral:1h", "ephemeral:1h"]);
+    expect(digest.tools).toMatchObject({ count: 1, each: [{ name: "lookup" }] });
+    expect(digest.messages[0]!.blocks).toHaveLength(5);
+    expect(digest.messages[0]!.blocks[4]!.cacheControl).toBe("ephemeral:1h");
+
+    const without = digestRequest(requestBody(false));
+    // The same units hash the same; only the reminder is extra.
+    expect(without.system).toEqual(digest.system);
+    expect(without.tools.hash).toBe(digest.tools.hash);
+    expect(without.messages[0]!.blocks.map((unit) => unit.hash)).toEqual(digest.messages[0]!.blocks.filter((_unit, index) => index !== 2).map((unit) => unit.hash));
+    // The user id is not part of what is compared; a real setting is.
+    expect(digestRequest({ ...requestBody(true), metadata: { user_id: "another" } }).rest).toBe(digest.rest);
+    expect(digestRequest({ ...requestBody(true), max_tokens: 1 }).rest).not.toBe(digest.rest);
+  });
+
+  it("reads the usage a stream or a JSON answer reports, compressed or not", () => {
+    const stream = [
+      'event: message_start', 'data: {"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":6085,"cache_creation_input_tokens":39,"output_tokens":1}}}', "",
+      'event: message_delta', 'data: {"type":"message_delta","usage":{"output_tokens":17}}', "",
+    ].join("\n");
+    expect(usageFromResponse(stream)).toEqual({ input: 3, output: 17, cacheRead: 6085, cacheWrite: 39 });
+    expect(usageFromResponse('{"usage":{"input_tokens":5,"output_tokens":2}}')).toEqual({ input: 5, output: 2, cacheRead: 0, cacheWrite: 0 });
+    expect(usageFromResponse("not an answer")).toBeNull();
+    expect(usageFromResponse(responseText(zlib.gzipSync(stream), "gzip"))).toMatchObject({ cacheRead: 6085 });
+    expect(usageFromResponse(responseText(zlib.brotliCompressSync(stream), "br"))).toMatchObject({ cacheRead: 6085 });
+    expect(responseText(Buffer.from("garbage"), "gzip")).toBe("");
+  });
+
+  it("records what passes through, redacted, without changing a byte of it", async () => {
+    // A local stand-in for the provider: it keeps what it was sent and answers with a stream.
+    const received: Array<{ url: string; authorization: string | undefined; body: string }> = [];
+    const upstream = http.createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        received.push({ url: request.url ?? "", authorization: request.headers.authorization, body: Buffer.concat(chunks).toString("utf8") });
+        const answer = 'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":6085,"output_tokens":1}}}\n\n';
+        response.writeHead(200, { "content-type": "text/event-stream", "content-encoding": "gzip" });
+        response.end(zlib.gzipSync(answer));
+      });
+    });
+    const upstreamPort = await freePort();
+    await new Promise<void>((done) => upstream.listen(upstreamPort, "127.0.0.1", () => done()));
+    const dir = join(scratch, "capture");
+    const port = await freePort();
+    const pass = await startPassThrough(port, { upstream: { protocol: "http:", host: "127.0.0.1", port: upstreamPort }, onExchange: captureTo(dir, "passthrough", { home: "/home/someone", user: "someone" }) });
+    const plainPort = await freePort();
+    const plain = await startPassThrough(plainPort, { upstream: { protocol: "http:", host: "127.0.0.1", port: upstreamPort } });
+    try {
+      const sent = JSON.stringify(requestBody(true));
+      const headers = { authorization: "Bearer sk-live-secret", "content-type": "application/json", "x-claude-code-session-id": "session-one" };
+      const answer = await fetch(`http://127.0.0.1:${port}/v1/messages?beta=true`, { method: "POST", headers, body: sent });
+      expect(await answer.text()).toContain("message_start"); // the answer came back intact
+      await fetch(`http://127.0.0.1:${port}/api/hello`, { method: "GET" }); // not a model call: not recorded
+      await fetch(`http://127.0.0.1:${plainPort}/v1/messages`, { method: "POST", headers, body: sent }); // no capture asked for
+
+      // The provider got exactly what was sent, credential included, on both.
+      expect(received.map((entry) => entry.url)).toEqual(["/v1/messages?beta=true", "/api/hello", "/v1/messages"]);
+      expect(received[0]!.body).toBe(sent);
+      expect(received[0]!.authorization).toBe("Bearer sk-live-secret");
+      expect(received[2]!.body).toBe(sent);
+
+      const index = readFileSync(join(dir, "index.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, any>);
+      expect(index).toHaveLength(1);
+      expect(index[0]).toMatchObject({ seq: 1, label: "passthrough", session: "session-one", status: 200, usage: { cacheWrite: 6085, cacheRead: 0 }, file: "passthrough-0001.json" });
+      const saved = readFileSync(join(dir, "passthrough-0001.json"), "utf8");
+      for (const secret of ["sk-live-secret", "someone@example.com", "user_abc_account_1234", "/home/someone"]) expect(saved).not.toContain(secret);
+      expect(saved).toContain("[email]");
+      expect(saved).toContain("<total_tokens>15000000 tokens left</total_tokens>");
+      expect(JSON.parse(saved).headers.authorization).toBe("[redacted]");
+      // Hashes are of the real bytes, so they still match a digest of what was sent.
+      expect(index[0]!.digest).toEqual(digestRequest(requestBody(true)));
+      expect(readdirSync(dir).sort()).toEqual(["index.jsonl", "passthrough-0001.json"]);
+    } finally {
+      for (const server of [pass, plain, upstream]) { server.close(); server.closeAllConnections(); }
+    }
+  });
+});
+
+describe("capture-diff", () => {
+  /** Three sessions through one hop: with the reminder, without it, without it again. */
+  function captured(): string {
+    const dir = join(scratch, "sessions");
+    const record = captureTo(dir, "passthrough", { home: "/home/someone", user: "someone" });
+    record(exchange(requestBody(true), "aaaaaaaa-1"));
+    record(exchange(requestBody(false), "bbbbbbbb-2"));
+    record(exchange(requestBody(false), "cccccccc-3"));
+    return dir;
+  }
+
+  it("finds the first unit at which two sessions part, and where the cache marks are around it", () => {
+    const dir = captured();
+    const [one, two, three] = readSessions(dir);
+    expect(firstDifference(dir, two!, three!)).toBeNull();
+    const difference = firstDifference(dir, one!, two!)!;
+    expect(difference).toMatchObject({
+      request: 1, where: "message 1 (user) block 3", kind: "only-a", chars: { b: null },
+      nextMark: "message 1 (user) block 5", marksBefore: 2, text: { a: REMINDER, b: null },
+    });
+    // The other way round it is the second session's extra block.
+    expect(firstDifference(dir, two!, one!)).toMatchObject({ kind: "only-b", where: "message 1 (user) block 3", text: { a: null, b: REMINDER } });
+    // Claude Code's billing-header line changes with the prompt and the provider does not count it: stepped over.
+    const header = requestBody(false) as { system: Array<{ text: string }> };
+    header.system[0]!.text = "x-anthropic-billing-header: cc_version=2.1.330.9c5; cc_entrypoint=sdk-cli;";
+    const again = captureTo(dir, "passthrough");
+    again(exchange(header, "eeeeeeee-5"));
+    expect(digestRequest(header).system[0]!.kind).toBe("billing-header");
+    expect(firstDifference(dir, three!, readSessions(dir)[3]!)).toBeNull();
+    // A changed block, rather than an extra one.
+    const record = captureTo(dir, "passthrough");
+    record(exchange(requestBody(false, "A different question?"), "dddddddd-4"));
+    expect(firstDifference(dir, three!, readSessions(dir)[4]!)).toMatchObject({ kind: "changed", where: "message 1 (user) block 4", nextMark: "message 1 (user) block 4" });
+  });
+
+  it("says it in words", () => {
+    const text = captureDiff(captured());
+    expect(text).toContain("3 sessions in");
+    expect(text).toContain("session 1 against session 2 (passthrough): they part at request 1, message 1 (user) block 3.");
+    expect(text).toContain("Session 1 has a block here that the other does not");
+    expect(text).toContain("<total_tokens>15000000 tokens left</total_tokens>");
+    expect(text).toContain("It sits before the cache mark on message 1 (user) block 5, with 2 marks ahead of it");
+    expect(text).toContain("session 2 against session 3 (passthrough): identical, 1 request.");
+    expect(captureDiff(captured(), [3, 2])).toContain("session 3 against session 2 (passthrough): identical");
+    expect(() => captureDiff(join(scratch, "nothing-here"))).toThrow(/No capture found/);
+  });
+});
+
+// ------------------------------------------------------------ cache state
+
+describe("cache state is not a saving", () => {
+  /** Per million tokens: input 1, output 5, cache read 0.1, 5m write 1.25, 1h write 2. */
+  const price = (_id: string, t: { input: number; output: number; cacheRead: number; cacheWrite5m: number; cacheWrite1h: number }): number =>
+    (t.input + t.output * 5 + t.cacheRead * 0.1 + t.cacheWrite5m * 1.25 + t.cacheWrite1h * 2) / 1e6;
+  const run = (path: PathName, round: string, cacheRead: number, cacheWrite1h: number, over: Partial<RunRow> = {}): RunRow => {
+    const tokens = { input: 15, output: 300, cacheRead, cacheWrite5m: 0, cacheWrite1h };
+    const usd = price("claude-haiku-4-5", tokens);
+    // Under the real model's name: the report prices the moved tokens from MESH's published list.
+    return row({ path, round, costUsd: usd, usage: { "claude-haiku-4-5": { ...tokens, usd } }, ...over });
+  };
+
+  it("recognises a pair where one run wrote what the other read", () => {
+    // The tool-heavy pair that was reported as a 25% saving: MESH read 836 tokens the pass-through wrote.
+    const mesh = run("mesh", "r1", 36267, 521);
+    const other = run("passthrough", "r1", 35431, 1356);
+    expect(cacheStateDiffers(mesh, other, price)).toBe("mesh-warm");
+    expect(cacheStateDiffers(other, mesh, price)).toBe("mesh-cold");
+    // The document pair: 113k written on one side, read on the other.
+    expect(cacheStateDiffers(run("mesh", "r1", 282436, 232), run("passthrough", "r1", 169518, 113140), price)).toBe("mesh-warm");
+  });
+
+  it("does not mistake other differences for it", () => {
+    // Ordinary run-to-run wobble: a few more written AND a few more read.
+    expect(cacheStateDiffers(run("mesh", "r1", 35490, 1388), run("passthrough", "r1", 35431, 1356), price)).toBeNull();
+    // A lever that removes tokens lowers both reads and writes.
+    expect(cacheStateDiffers(run("mesh", "r1", 30000, 1000), run("passthrough", "r1", 35000, 1300), price)).toBeNull();
+    // Tokens moved, but too few to matter to the cost of a large run.
+    expect(cacheStateDiffers(run("mesh", "r1", 1_000_100, 60_000), run("passthrough", "r1", 1_000_000, 60_100), price)).toBeNull();
+    // Identical runs.
+    expect(cacheStateDiffers(run("mesh", "r1", 100, 100), run("passthrough", "r1", 100, 100), price)).toBeNull();
+  });
+
+  it("sets such pairs aside from the median and counts which side was warm", () => {
+    const rows = [
+      run("passthrough", "r1", 35431, 1356), run("mesh", "r1", 36267, 521),   // MESH warm: set aside
+      run("passthrough", "r2", 36267, 521), run("mesh", "r2", 35431, 1356),   // MESH cold: set aside
+      run("passthrough", "r3", 35431, 1356), run("mesh", "r3", 35431, 1356),  // like for like: 0%
+      run("passthrough", "r4", 35431, 1356), run("mesh", "r4", 35000, 1340),  // like for like: a little cheaper
+    ];
+    const result = compare(rows, "passthrough", price);
+    expect(result).toMatchObject({ pairs: 2, setAside: 2, meshWarm: 1, meshCold: 1 });
+    expect(result.medianPercent!).toBeGreaterThan(-1);
+    expect(result.medianPercent!).toBeLessThan(0);
+    // Without the rule the two chance pairs would have swung the figure by 20% either way.
+    const naive = [rows[1]!, rows[3]!].map((mesh, index) => ((mesh.costUsd! - rows[index * 2]!.costUsd!) / rows[index * 2]!.costUsd!) * 100);
+    expect(Math.min(...naive)).toBeLessThan(-15);
+    expect(Math.max(...naive)).toBeGreaterThan(15);
+  });
+
+  it("shows cache tokens beside cost, the pairs set aside, and what MESH's ledger says acted", () => {
+    const rows: Row[] = [
+      run("direct", "r1", 35431, 1356), run("passthrough", "r1", 35431, 1356),
+      run("mesh", "r1", 36267, 521, { meshLedger: { requests: 4, levers: {} } }),
+      run("direct", "r2", 35431, 1356), run("passthrough", "r2", 35431, 1356),
+      run("mesh", "r2", 35431, 1356, { meshLedger: { requests: 4, levers: { "tool-schema-compaction": 3 } } }),
+    ];
+    const [report] = buildReports(rows);
+    const item = report!.repeat.workloads[0]!;
+    expect(item.paths.mesh).toMatchObject({ medianCacheRead: 35849, medianCacheWrite: 938.5 });
+    expect(item).toMatchObject({ meshRequests: 8, meshLevers: { "tool-schema-compaction": 3 } });
+    const text = renderReport(report!);
+    expect(text).toMatch(/path\s+runs\s+priced\s+median cost\s+cache read\s+cache write\s+passed/);
+    expect(text).toMatch(/pass-through\s+2\s+2\s+\$\S+\s+35,431\s+1,356\s+2\/2/);
+    expect(text).toContain("1 pair set aside, cache state differs (MESH the warm side in 1, the cold side in 0)");
+    expect(text).toContain("MESH levers that acted     tool-schema-compaction on 3, of 8 requests (from MESH's ledger)");
+    expect(text).toContain("that difference is cache state, not a saving");
+    // With every pair set aside there is no figure to print, and it says why.
+    const onlyChance = renderReport(buildReports(rows.slice(0, 3))[0]!);
+    expect(onlyChance).toContain("no like-for-like pairs yet; 1 pair set aside, cache state differs");
+    expect(renderReport(buildReports(rows.slice(0, 2))[0]!)).not.toContain("MESH levers that acted");
+  });
+
+  it("keeps runs taken under different conditions apart, and does not read rows from before the fix", () => {
+    const pinned = { tokenReminder: "off" as const, cacheTag: true };
+    const rows: Row[] = [...round("r1", 1, -1), ...round("r2", 1, -1, { conditions: pinned })];
+    const reports = buildReports(rows);
+    expect(reports.map((report) => report.conditions.tokenReminder)).toEqual(["natural", "off"]);
+    expect(renderReport(reports[0]!)).toContain("token reminder left as each path has it; one settling call at each change of path");
+    expect(renderReport(reports[0]!)).toContain("no path read a cache another path wrote");
+    expect(renderReport(reports[1]!)).toContain("token reminder pinned off on every path");
+    expect(renderReport(buildReports(round("r1", 1, -1, { conditions: { tokenReminder: "natural", cacheTag: false } }))[0]!)).toContain("Paths were NOT tagged");
+
+    const file = join(scratch, "runs.jsonl");
+    const old = { ...row({ path: "direct", round: "r0", costUsd: 9 }), schema: 1 };
+    writeFileSync(file, `${JSON.stringify(old)}\n${JSON.stringify(row({ path: "direct", round: "r1", costUsd: 1 }))}\n`);
+    expect(readRunsFile(file)).toMatchObject({ older: 1, rows: [{ round: "r1" }] });
+    expect(reportText(scratch, {}, false)).toContain("1 earlier row in the file was not read");
+    expect(JSON.parse(reportText(scratch, {}, true))).toMatchObject({ olderRowsNotRead: 1, reports: [{ runs: 1 }] });
+  });
+});
+
+// ----------------------------------------------------- settling and tags
+
+describe("settling a path and tagging its content", () => {
+  const plan = { replies: [{ match: "capital city of Australia", reply: "Canberra" }] };
+
+  it("makes one throwaway call at each change of path, and records none of them", async () => {
+    const { claude, calls } = stub(plan);
+    const cleanup = new Cleanup();
+    let result;
+    try {
+      result = await runSandbox(options(claude, { tasks: ["lean-control"], paths: ["direct", "passthrough"], rounds: 2, tokenReminder: "natural" }), cleanup, fakeDeps());
+    } finally { cleanup.run(); }
+    expect(result.runs).toBe(8);
+    const made = calls();
+    const kind = (call: StubCall): string => `${call.prompt.startsWith(SETTLE_STEP.prompt) ? "settle" : "run"}:${call.env.ANTHROPIC_BASE_URL === null ? "direct" : "proxied"}`;
+    // Round 1 goes direct then pass-through; round 2 pass-through then direct, so its first path needs no settling.
+    expect(made.map(kind)).toEqual([
+      "settle:direct", "run:direct", "run:direct", "settle:proxied", "run:proxied", "run:proxied",
+      "run:proxied", "run:proxied", "settle:direct", "run:direct", "run:direct",
+    ]);
+    // The reminder is left to Claude Code, and the settling call carries no tag.
+    expect(made.every((call) => call.env.CLAUDE_CODE_TOTAL_TOKENS_REMINDER === null)).toBe(true);
+    expect(made.filter((call) => kind(call).startsWith("settle")).every((call) => call.options["--system-prompt"] === "You reply with one word." && call.flags.includes("--no-session-persistence"))).toBe(true);
+    const rows = readRows(join(scratch, "out", "runs.jsonl")) as RunRow[];
+    expect(rows).toHaveLength(8);
+    expect(rows.every((written) => written.conditions.tokenReminder === "natural" && written.turns === 1)).toBe(true);
+  }, 60_000);
+
+  it("treats the usage limit on a settling call as the limit, not as a failed run", async () => {
+    const { claude, calls } = stub({ ...plan, limitOnCalls: [1] });
+    const cleanup = new Cleanup();
+    let result;
+    try {
+      result = await runSandbox(options(claude, { tasks: ["lean-control"], paths: ["direct"], tokenReminder: "natural" }), cleanup, fakeDeps());
+    } finally { cleanup.run(); }
+    expect(result).toMatchObject({ runs: 0, limits: 1, stopped: "limit" });
+    expect(calls()).toHaveLength(1);
+    expect(readRows(join(scratch, "out", "runs.jsonl")).map((written) => [written.kind, written.phase])).toEqual([["limit", "first"]]);
+  }, 60_000);
+
+  it("can be told to share the cache as before: no tag anywhere", async () => {
+    const { claude, calls } = stub(plan);
+    const cleanup = new Cleanup();
+    try {
+      await runSandbox(options(claude, { tasks: ["lean-control"], paths: ["direct"], sharedCache: true }), cleanup, fakeDeps());
+    } finally { cleanup.run(); }
+    expect(calls().every((call) => call.options["--system-prompt"] === "You answer in as few words as possible.")).toBe(true);
+    expect((readRows(join(scratch, "out", "runs.jsonl")) as RunRow[]).every((written) => written.conditions.cacheTag === false)).toBe(true);
+  }, 60_000);
+
+  it("builds a tag of six common words, and leads the task's own content with it", () => {
+    let next = 0;
+    expect(newTag(() => next++)).toBe("amber birch cedar delta ember flint");
+    expect(newTag().split(" ")).toHaveLength(6);
+    expect(newTag()).toMatch(/^[a-z]+( [a-z]+){5}$/);
+    const tagged = claudeArgs({ model: "m", workdir: "/w", step: leanControl.steps[0]!, resume: null, persistSession: false, tag: "amber birch cedar delta ember flint" });
+    expect(tagged[tagged.indexOf("--system-prompt") + 1]).toBe("Session tag: amber birch cedar delta ember flint.\n\nYou answer in as few words as possible.");
+    const coding = claudeArgs({ model: "m", workdir: "/w", step: codingFix.steps[0]!, resume: null, persistSession: true, tag: "x y" });
+    expect(coding[coding.indexOf("--append-system-prompt") + 1]).toBe(tagLine("x y"));
+    expect(coding).not.toContain("--system-prompt");
+  });
+
+  it("puts the tag into the tool definitions, which the provider's cache reads first", () => {
+    const folder = workdir("tagged-tools");
+    toolHeavy.setup(folder, { tag: "amber birch cedar delta ember flint" });
+    const config = JSON.parse(readFileSync(join(folder, "mcp.json"), "utf8")) as { mcpServers: { ops: { args: string[] } } };
+    expect(config.mcpServers.ops.args.slice(-2)).toEqual(["--tag", "amber birch cedar delta ember flint"]);
+    const list = (args: string[]): Array<{ name: string; description: string }> =>
+      JSON.parse(spawnSync(process.execPath, [SERVER, "--list", ...args], { encoding: "utf8" }).stdout) as Array<{ name: string; description: string }>;
+    const tagged = list(["--tag", "amber birch cedar delta ember flint"]);
+    expect(tagged.every((tool) => tool.description.startsWith(`${tagLine("amber birch cedar delta ember flint")}\n\n`))).toBe(true);
+    // Without a tag the definitions are as before.
+    expect(list([]).every((tool) => !tool.description.includes("Session tag"))).toBe(true);
+    const plainFolder = workdir("plain-tools");
+    toolHeavy.setup(plainFolder);
+    expect(readFileSync(join(plainFolder, "mcp.json"), "utf8")).not.toContain("--tag");
+  });
+});
+
+describe("MESH's ledger", () => {
+  it("counts the requests and the levers that acted, from a given line on", () => {
+    const dir = workdir("ledger");
+    expect(readLedger(dir)).toEqual({ lines: 0, requests: 0, levers: {} });
+    writeFileSync(join(dir, "proxy-anthropic.jsonl"), [
+      JSON.stringify({ event: { status: "succeeded", levers: [] } }),
+      JSON.stringify({ event: { status: "succeeded", levers: [{ leverId: "tool-schema-compaction", savedUsd: 0.1 }] } }),
+      JSON.stringify({ status: "succeeded", levers: [{ leverId: "tool-schema-compaction" }, { leverId: "cache-prefix-repair" }] }),
+      "",
+    ].join("\n"));
+    expect(readLedger(dir)).toEqual({ lines: 3, requests: 3, levers: { "tool-schema-compaction": 2, "cache-prefix-repair": 1 } });
+    expect(readLedger(dir, 2)).toEqual({ lines: 3, requests: 1, levers: { "tool-schema-compaction": 1, "cache-prefix-repair": 1 } });
+    expect(readLedger(dir, 3)).toEqual({ lines: 3, requests: 0, levers: {} });
+  });
+
+  it("is attached to runs on the mesh path only", async () => {
+    const { claude } = stub({ replies: [{ match: "capital city of Australia", reply: "Canberra" }] });
+    const ledgerDir = workdir("mesh-ledger");
+    writeFileSync(join(ledgerDir, "proxy-anthropic.jsonl"), `${JSON.stringify({ event: { levers: [{ leverId: "earlier" }] } })}\n`);
+    const cleanup = new Cleanup();
+    try {
+      await runSandbox(
+        options(claude, { tasks: ["lean-control"], paths: ["direct", "mesh"] }), cleanup,
+        fakeDeps({ startMesh: async () => ({ url: FAKE_MESH_URL, stop: () => {}, healthy: async () => true, ledgerDir }) }),
+      );
+    } finally { cleanup.run(); }
+    const rows = readRows(join(scratch, "out", "runs.jsonl")) as RunRow[];
+    expect(rows.filter((written) => written.path === "direct").every((written) => written.meshLedger === undefined)).toBe(true);
+    // Nothing was added to the ledger during these runs, and what was there before is not counted.
+    expect(rows.filter((written) => written.path === "mesh").map((written) => written.meshLedger)).toEqual([{ requests: 0, levers: {} }, { requests: 0, levers: {} }]);
+  }, 60_000);
+});
+
 describe("the command line", () => {
   const run = (script: string, args: string[]): { status: number | null; stdout: string; stderr: string } => {
     const result = spawnSync(process.execPath, ["--import", "tsx", join(HERE, script), ...args], { cwd: REPO, encoding: "utf8", timeout: 100_000 });
@@ -1003,6 +1467,7 @@ describe("the command line", () => {
     expect(again.stdout).toBe(first.stdout);
     const data = JSON.parse(run("report-cli.ts", ["--out", out, "--json"]).stdout) as { reports: Array<{ runs: number; repeat: { workloads: Array<{ workload: string }> } }> };
     expect(data.reports[0]!.runs).toBe(2);
+    expect(first.stdout).toContain("token reminder left as each path has it");
     expect(data.reports[0]!.repeat.workloads[0]!.workload).toBe("already lean");
     expect(run("report-cli.ts", ["--out", out, "--since", "2999-01-01"]).stdout).toContain("No runs recorded");
   }, 120_000);
@@ -1010,7 +1475,7 @@ describe("the command line", () => {
   it("exits 2 with a clear message at the usage limit, and --dry-run calls nothing", () => {
     const limited = stub({ ...goodPlan(), limitOnCalls: [1] });
     const out = join(scratch, "cli-limit");
-    const stopped = run("run.ts", ["--claude", limited.claude, "--tasks", "lean-control", "--paths", "direct", "--out", out, "--json"]);
+    const stopped = run("run.ts", ["--claude", limited.claude, "--tasks", "lean-control", "--paths", "direct", "--no-token-reminder", "--out", out, "--json"]);
     expect(stopped.status).toBe(2);
     expect(stopped.stderr).toContain("the Claude login is at its usage limit");
     expect(JSON.parse(stopped.stdout).reports[0]).toMatchObject({ runs: 0, limitStops: 1 });

@@ -63,8 +63,12 @@ export type TaskDefinition = {
   /** The category this task stands for; the report groups by it. */
   workload: string;
   description: string;
-  /** Write the fixture files into an empty directory. Same bytes every time. */
-  setup(workdir: string): void;
+  /**
+   * Write the fixture files into an empty directory. Same bytes every time,
+   * except where a task puts the run's tag into content it controls (the
+   * tool-heavy task's tool descriptions), so paths do not share a cache.
+   */
+  setup(workdir: string, run?: { tag?: string }): void;
   steps: Step[];
   /** Deterministic code only: run a test, look for a planted fact, read a log. Never a model. */
   grade(context: GradeContext): Grade;
@@ -100,8 +104,29 @@ export type MeshIdentity = {
   policy?: "default" | "installed";
 };
 
+/**
+ * How the client was set up for a run. Rows taken under different conditions
+ * are not comparable, so the report keeps them apart.
+ */
+export type Conditions = {
+  /**
+   * "natural": Claude Code's token reminder left as each path has it, with a
+   * settling call at each change of path. "off": pinned off on every path.
+   */
+  tokenReminder: "natural" | "off";
+  /** Each path's content carried its own tag, so paths did not share the provider's cache. */
+  cacheTag: boolean;
+};
+
+/**
+ * Schema 2. Schema 1 rows over-counted every resumed session (a resumed call
+ * reports the session's running totals, and they were added up as if per
+ * call), and their paths shared a cache. The report does not read them.
+ */
+export const ROW_SCHEMA = 2;
+
 type RowBase = {
-  schema: 1;
+  schema: 2;
   /** When the run started, ISO 8601 UTC. */
   at: string;
   /** Paths are compared within a round. */
@@ -116,6 +141,7 @@ type RowBase = {
   model: string;
   claudeVersion: string;
   mesh: MeshIdentity;
+  conditions: Conditions;
 };
 
 /** One task on one path in one phase. */
@@ -130,6 +156,11 @@ export type RunRow = RowBase & {
   detail: string;
   /** Why the run did not complete, or null. */
   error: string | null;
+  /**
+   * On the mesh path: what MESH's own ledger recorded for this run. How many
+   * requests it saw, and how many times each lever acted on one.
+   */
+  meshLedger?: { requests: number; levers: Record<string, number> };
 };
 
 /** The login hit its usage limit. Not a task failure. */

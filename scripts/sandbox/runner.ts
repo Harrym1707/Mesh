@@ -8,21 +8,22 @@
  * forwarding of them. No telemetry.
  */
 import type { ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import type http from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { freePort, settingsHash, startPassThrough } from "../lib/claude-harness.js";
-import { claudeVersion, killGroup, runStep, type StepOutcome } from "./claude.js";
-import { identifyMesh, startMesh, type MeshTarget, type RunningMesh } from "./mesh.js";
+import { SETTLE_STEP, claudeVersion, killGroup, runStep, type StepOutcome } from "./claude.js";
+import { captureTo } from "./capture.js";
+import { identifyMesh, readLedger, startMesh, type MeshTarget, type RunningMesh } from "./mesh.js";
 import { rng } from "./fixtures.js";
-import { TASKS, drawTasks, selectTasks } from "./tasks/index.js";
+import { TASKS, drawTasks, selectTasks, weightedTasks } from "./tasks/index.js";
 import {
   ALL_PATHS, PHASES,
-  type LimitRow, type MeshIdentity, type ModelUsage, type PathName, type Phase, type Row, type RunRow, type Task,
+  type LimitRow, type MeshIdentity, type ModelUsage, type PathName, type Phase, type Row, type RunRow, type Task, type TokenClasses,
 } from "./types.js";
-import { addUsage, limitWaitMs, totalCost, type Pricer } from "./usage.js";
+import { addUsage, limitWaitMs, ownTokens, priceTokens, totalCost, type Pricer } from "./usage.js";
 
 export const DEFAULT_MODEL = "claude-haiku-4-5";
 export const DEFAULT_OUT = join(homedir(), ".mesh-sandbox");
@@ -54,13 +55,23 @@ export type RunnerOptions = {
   toolSearch: boolean;
   json: boolean;
   dryRun: boolean;
+  /** Opt-in: save every request through the pass-through, and what MESH sends on, redacted, in this folder. */
+  capture?: string;
+  /**
+   * "natural" (default): leave Claude Code's token reminder as each path has
+   * it, and make a settling call at each change of path. "off": pin it off on
+   * every path and make no settling calls.
+   */
+  tokenReminder: "natural" | "off";
+  /** Do not tag each path's content, so paths share the provider's cache as they did before. For diagnosis. */
+  sharedCache: boolean;
 };
 
 export function defaultOptions(): RunnerOptions {
   return {
     all: false, perRound: DEFAULT_PER_ROUND, paths: [...ALL_PATHS], rounds: 1, loop: false, maxRunsPerHour: DEFAULT_MAX_RUNS_PER_HOUR,
     claude: "claude", model: DEFAULT_MODEL, out: DEFAULT_OUT, mesh: { kind: "checkout" },
-    toolSearch: true, json: false, dryRun: false,
+    toolSearch: true, json: false, dryRun: false, tokenReminder: "natural", sharedCache: false,
   };
 }
 
@@ -82,6 +93,12 @@ export const RUN_USAGE = `Usage: corepack pnpm sandbox [options]
   --no-tool-search          do not set ENABLE_TOOL_SEARCH behind a proxy
   --out <dir>               where runs.jsonl lives (default ~/.mesh-sandbox)
   --dry-run                 print what would run and stop; calls nothing
+  --capture <dir>           save each request through the pass-through, and what MESH sends
+                            on, in <dir> (credentials and the account email redacted),
+                            with hashes for comparing sessions: see sandbox:capture-diff
+  --no-token-reminder       pin Claude Code's <total_tokens> reminder off on every path, instead
+                            of settling each path with a throwaway call before measuring on it
+  --shared-cache            diagnosis: do not tag each path's content (paths then share a cache)
   --json                    print the final report as JSON only
 `;
 
@@ -127,6 +144,9 @@ export function parseRunnerArgs(argv: string[]): RunnerOptions {
     else if (key === "--no-tool-search") options.toolSearch = false;
     else if (key === "--out") options.out = resolve(value());
     else if (key === "--dry-run") options.dryRun = true;
+    else if (key === "--capture") options.capture = resolve(value());
+    else if (key === "--no-token-reminder") options.tokenReminder = "off";
+    else if (key === "--shared-cache") options.sharedCache = true;
     else if (key === "--json") options.json = true;
     else throw new Error(`Unknown option ${key}.\n\n${RUN_USAGE}`);
   }
@@ -171,7 +191,7 @@ export type RunnerDeps = {
   random?: () => number;
   price?: Pricer;
   /** Replaced in tests, where no MESH is started. */
-  startMesh: (target: MeshTarget, ledgerDir: string, live: Set<ChildProcess>) => Promise<RunningMesh>;
+  startMesh: (target: MeshTarget, ledgerDir: string, live: Set<ChildProcess>, upstream?: string) => Promise<RunningMesh>;
   identifyMesh: (target: MeshTarget) => MeshIdentity;
   /** Asked before every run; true stops the loop after the current run. */
   stopRequested: () => boolean;
@@ -205,6 +225,8 @@ export type RunnerResult = {
 export class Cleanup {
   readonly live = new Set<ChildProcess>();
   passThrough: http.Server | null = null;
+  /** Only with --capture: the recording hop between MESH and the provider. */
+  behindMesh: http.Server | null = null;
   mesh: { stop(): void } | null = null;
   root: string | null = null;
   private done = false;
@@ -216,9 +238,10 @@ export class Cleanup {
     this.mesh?.stop();
     for (const child of this.live) killGroup(child);
     this.live.clear();
-    if (this.passThrough !== null) {
-      this.passThrough.close();
-      this.passThrough.closeAllConnections();
+    for (const server of [this.passThrough, this.behindMesh]) {
+      if (server === null) continue;
+      server.close();
+      server.closeAllConnections();
     }
     if (this.root !== null) {
       removeSessionFolders(this.root);
@@ -246,18 +269,35 @@ export function removeSessionFolders(root: string, folder: string = root, projec
   }
 }
 
+const TAG_WORDS = [
+  "amber", "birch", "cedar", "delta", "ember", "flint", "grove", "heron", "ivory", "jade", "kestrel", "lark", "maple", "north", "olive", "pine",
+  "quartz", "river", "slate", "thorn", "umber", "violet", "willow", "yarrow", "zinc", "alder", "basil", "coral", "dune", "elm", "fern", "garnet",
+];
+
+/**
+ * A fresh tag: six common words. Random, so two paths (or two rounds within
+ * the cache's lifetime) never get the same one; words rather than hex, so
+ * every tag is the same handful of tokens and no path's request is longer.
+ */
+export function newTag(pick: (max: number) => number = randomInt): string {
+  return Array.from({ length: 6 }, () => TAG_WORDS[pick(TAG_WORDS.length)]!).join(" ");
+}
+
 type Attempt =
   | { kind: "run"; usage: Record<string, ModelUsage>; turns: number; pass: boolean; detail: string; error: string | null }
   | { kind: "limit"; message: string };
 
 /** One task, start to finish, on one path: every step, then the grade. */
 async function attempt(
-  task: Task, workdir: string, options: RunnerOptions, pathEnv: Record<string, string>, cleanup: Cleanup, price: Pricer | undefined,
+  task: Task, workdir: string, options: RunnerOptions, pathEnv: Record<string, string>, cleanup: Cleanup, price: Pricer | undefined, tag: string | undefined,
 ): Promise<Attempt> {
   const usage: Record<string, ModelUsage> = {};
   const replies: string[] = [];
   let turns = 0;
   let session: string | null = null;
+  // What the session had reported before this step: a resumed call reports
+  // the session's running totals, and only the difference is this step's.
+  let reportedSoFar: Record<string, TokenClasses> | null = null;
   for (const [index, step] of task.steps.entries()) {
     const resume = step.session === "resume" ? session : null;
     if (step.session === "resume" && resume === null) {
@@ -265,11 +305,12 @@ async function attempt(
     }
     const outcome: StepOutcome = await runStep(
       options.claude,
-      { model: options.model, workdir, step, resume, persistSession: task.steps[index + 1]?.session === "resume" || step.session === "resume" },
-      pathEnv, cleanup.live, price,
+      { model: options.model, workdir, step, resume, persistSession: task.steps[index + 1]?.session === "resume" || step.session === "resume", ...(tag !== undefined ? { tag } : {}) },
+      pathEnv, cleanup.live, options.tokenReminder === "off",
     );
     if (outcome.kind === "limit") return outcome;
-    addUsage(usage, outcome.usage);
+    addUsage(usage, priceTokens(ownTokens(outcome.tokens, resume !== null ? reportedSoFar : null, outcome.callTokens), price));
+    reportedSoFar = outcome.tokens;
     turns += outcome.turns;
     if (outcome.kind === "error") {
       return { kind: "run", usage, turns, pass: false, detail: `step ${index + 1} of ${task.steps.length} did not complete`, error: `step ${index + 1}: ${outcome.error}` };
@@ -296,7 +337,7 @@ export function roundMode(options: RunnerOptions): "list" | "all" | "weighted" {
 
 export function planLines(options: RunnerOptions, registry: readonly Task[]): string[] {
   const mode = roundMode(options);
-  const fixed = mode === "list" ? selectTasks(options.tasks, registry) : [...registry];
+  const fixed = mode === "list" ? selectTasks(options.tasks, registry) : weightedTasks(registry);
   const perRunSet = options.paths.length * PHASES.length;
   const totalWeight = registry.reduce((sum, task) => sum + task.weight, 0);
   const taskCount = mode === "weighted" ? options.perRound : fixed.length;
@@ -307,13 +348,16 @@ export function planLines(options: RunnerOptions, registry: readonly Task[]): st
     : fixed.reduce((sum, task) => sum + task.steps.length, 0) * perRunSet;
   return [
     mode === "weighted"
-      ? `tasks    ${options.perRound} a round, drawn by weight: ${registry.map((task) => `${task.id} ${task.weight}`).join(", ")} (of ${totalWeight})` +
+      ? `tasks    ${options.perRound} a round, drawn by weight: ${weightedTasks(registry).map((task) => `${task.id} ${task.weight}`).join(", ")} (of ${totalWeight})` +
         (options.seed !== undefined ? `, seed ${options.seed}` : "")
       : `tasks    ${fixed.map((task) => task.id).join(", ")}${mode === "all" ? " (--all: each once a round)" : ""}`,
     `paths    ${options.paths.join(", ")} (order rotates each round)`,
     `rounds   ${options.loop ? "for ever (--loop)" : options.rounds}`,
     `a round  ${perRound} runs, ${mode === "weighted" ? "about " : ""}${calls} claude calls; at most ${options.maxRunsPerHour} runs an hour` +
       (perRound > options.maxRunsPerHour ? `, so a round takes over ${Math.floor(perRound / options.maxRunsPerHour)} hour(s)` : ""),
+    options.tokenReminder === "natural" && options.paths.length > 1
+      ? `settling one throwaway call (about 500 tokens) at each change of path, not recorded as a run`
+      : `settling none${options.tokenReminder === "off" ? ": the token reminder is pinned off on every path" : ""}`,
     `model    ${options.model}`,
     `out      ${join(options.out, "runs.jsonl")}`,
   ];
@@ -327,7 +371,7 @@ export function planLines(options: RunnerOptions, registry: readonly Task[]): st
 export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overrides: Partial<RunnerDeps> = {}): Promise<RunnerResult> {
   const deps: RunnerDeps = { ...defaultDeps(), ...overrides };
   const mode = roundMode(options);
-  const listed = mode === "list" ? selectTasks(options.tasks, deps.tasks) : [...deps.tasks];
+  const listed = mode === "list" ? selectTasks(options.tasks, deps.tasks) : weightedTasks(deps.tasks);
   const random = deps.random ?? (options.seed !== undefined ? rng(options.seed) : Math.random);
   const settingsBefore = settingsHash();
   const mesh = deps.identifyMesh(options.mesh);
@@ -348,11 +392,19 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
   // writes ~/.claude/settings.json; the hash check below proves it.
   if (options.paths.includes("passthrough")) {
     const port = await freePort();
-    cleanup.passThrough = await startPassThrough(port);
+    cleanup.passThrough = await startPassThrough(port, options.capture !== undefined ? { onExchange: captureTo(options.capture, "passthrough") } : {});
     pathEnv.passthrough = { ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ...proxyEnv };
   }
+  let behindMesh: string | undefined;
+  if (options.capture !== undefined && options.paths.includes("mesh")) {
+    // What MESH sends on, recorded the same way, so it can be set beside what
+    // the plain pass-through sent for the same task.
+    const port = await freePort();
+    cleanup.behindMesh = await startPassThrough(port, { onExchange: captureTo(options.capture, "mesh-upstream") });
+    behindMesh = `http://127.0.0.1:${port}`;
+  }
   const bringUpMesh = async (): Promise<void> => {
-    proxy.mesh = await deps.startMesh(options.mesh, join(root, "ledger"), cleanup.live);
+    proxy.mesh = await deps.startMesh(options.mesh, join(root, "ledger"), cleanup.live, behindMesh);
     cleanup.mesh = proxy.mesh;
     pathEnv.mesh = { ANTHROPIC_BASE_URL: proxy.mesh.url, ...proxyEnv };
   };
@@ -365,6 +417,10 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
     deps.onRow?.(row);
   };
 
+  const conditions = { tokenReminder: options.tokenReminder, cacheTag: !options.sharedCache };
+  // The path the last claude session of ours ran on: Claude Code's next
+  // session still behaves as on that one (see SETTLE_STEP).
+  let settledOn: PathName | null = null;
   let runs = 0;
   let limits = 0;
   let consecutiveErrors = 0;
@@ -383,6 +439,9 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
         // request, so the repeat can only find a warm cache at the same path.
         // Its contents are wiped and written afresh before each phase.
         const workdir = mkdtempSync(join(root, `${task.id}-`));
+        // One tag for both phases too: this path's first run writes cache
+        // entries no other path can read, and its repeat run reads exactly those.
+        const tag = options.sharedCache ? undefined : newTag();
         for (const phase of PHASES) {
           if (deps.stopRequested()) { stopped = "requested"; message = "Stopped on request."; break rounds; }
           const waited = await budget.take();
@@ -393,13 +452,25 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
             await bringUpMesh();
           }
           emptyFolder(workdir);
-          task.setup(workdir);
+          task.setup(workdir, tag !== undefined ? { tag } : {});
           const started = deps.now();
           const base = {
-            schema: 1 as const, at: started.toISOString(), round: roundId, draw: slot + 1, task: task.id, workload: task.workload,
-            path, phase: phase as Phase, model: options.model, claudeVersion: version, mesh,
+            schema: 2 as const, at: started.toISOString(), round: roundId, draw: slot + 1, task: task.id, workload: task.workload,
+            path, phase: phase as Phase, model: options.model, claudeVersion: version, mesh, conditions,
           };
-          const result = await attempt(task, workdir, options, pathEnv[path], cleanup, deps.price);
+          let settleLimit: string | null = null;
+          if (options.tokenReminder === "natural" && settledOn !== path) {
+            const settled = await runStep(
+              options.claude, { model: options.model, workdir, step: SETTLE_STEP, resume: null, persistSession: false }, pathEnv[path], cleanup.live,
+            );
+            if (settled.kind === "limit") settleLimit = settled.message;
+          }
+          settledOn = path;
+          const ledgerDir = path === "mesh" ? proxy.mesh?.ledgerDir : undefined;
+          const ledgerFrom = ledgerDir !== undefined ? readLedger(ledgerDir).lines : 0;
+          const result = settleLimit !== null
+            ? { kind: "limit" as const, message: settleLimit }
+            : await attempt(task, workdir, options, pathEnv[path], cleanup, deps.price, tag);
 
           if (result.kind === "limit") {
             // The login's usage limit is not the task failing: record it as what it is.
@@ -424,6 +495,18 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
             ...base, kind: "run", usage: result.usage, costUsd: totalCost(result.usage), turns: result.turns,
             durationMs: deps.now().getTime() - started.getTime(), pass: result.pass, detail: result.detail, error: result.error,
           };
+          if (ledgerDir !== undefined) {
+            // MESH writes a request's ledger line as its answer finishes: read until the count stops moving.
+            let seen = readLedger(ledgerDir, ledgerFrom);
+            for (let tries = 0; tries < 5; tries += 1) {
+              await new Promise((done) => setTimeout(done, 150));
+              const again = readLedger(ledgerDir, ledgerFrom);
+              const settled = again.requests === seen.requests;
+              seen = again;
+              if (settled) break;
+            }
+            row.meshLedger = { requests: seen.requests, levers: seen.levers };
+          }
           write(row);
           runs += 1;
           deps.log(
