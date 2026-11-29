@@ -35,20 +35,14 @@
  *   --json                print the result as JSON only
  *   --fail-if-dearer      exit 1 when the warm mesh run costs more than direct
  */
-import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
-import http from "node:http";
-import https from "node:https";
-import { createServer, type AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { publishedModelPrices } from "../packages/core/src/model-prices.js";
-import { priceUsage, resolveModelId } from "../packages/core/src/price-catalogue.js";
-
-const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const SETTINGS = join(homedir(), ".claude", "settings.json");
+import { join, resolve } from "node:path";
+import {
+  REPO, cleanEnv, freePort, priceModel, settingsHash, startPassThrough, stopGroup, waitForHealth,
+  type ModelTokens,
+} from "./lib/claude-harness.js";
 
 function flag(name: string): boolean { return process.argv.includes(name); }
 function option(name: string, fallback: string): string {
@@ -62,47 +56,7 @@ const CLAUDE = option("--claude", "claude");
 const JSON_ONLY = flag("--json");
 const say = (line: string): void => { if (!JSON_ONLY) console.log(line); };
 
-const settingsHash = (): string =>
-  existsSync(SETTINGS) ? createHash("sha256").update(readFileSync(SETTINGS)).digest("hex") : "absent";
-
-function freePort(): Promise<number> {
-  return new Promise((done, fail) => {
-    const server = createServer();
-    server.once("error", fail);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address() as AddressInfo;
-      server.close(() => done(port));
-    });
-  });
-}
-
-/** A clean environment: nothing inherited that could change what Claude Code sends. */
-function cleanEnv(extra: Record<string, string>): Record<string, string> {
-  const keep = ["HOME", "PATH", "USER", "LOGNAME", "TMPDIR"];
-  const env: Record<string, string> = { SHELL: "/bin/sh", TERM: "dumb", LANG: "en_US.UTF-8" };
-  for (const key of keep) if (process.env[key] !== undefined) env[key] = process.env[key]!;
-  return { ...env, ...extra };
-}
-
-type ModelTokens = { fresh: number; cacheRead: number; cacheWrite: number; output: number; usd: number | null };
 type Run = { ok: boolean; reply: string; inputTokens: number; usd: number | null; models: Record<string, ModelTokens> };
-
-function priceModel(id: string, tokens: Omit<ModelTokens, "usd">, write1h: number): number | null {
-  const resolved = resolveModelId(publishedModelPrices, "anthropic", id);
-  if (resolved.status === "unresolved") return null;
-  const priced = priceUsage(
-    publishedModelPrices,
-    { provider: "anthropic", model: resolved.model, at: new Date().toISOString().slice(0, 10), mode: "standard" },
-    {
-      inputTokens: tokens.fresh + tokens.cacheRead + tokens.cacheWrite,
-      outputTokens: tokens.output,
-      cachedInputTokens: tokens.cacheRead,
-      cacheWriteInputTokens: tokens.cacheWrite,
-      cacheWrite1hInputTokens: Math.min(write1h, tokens.cacheWrite),
-    },
-  );
-  return priced.status === "priced" ? priced.costUsd : null;
-}
 
 /** Run the CLI without blocking this process (the pass-through lives in it). */
 function capture(cwd: string, extraEnv: Record<string, string>): Promise<{ stdout: string; stderr: string }> {
@@ -162,42 +116,6 @@ async function runClaude(cwd: string, extraEnv: Record<string, string>): Promise
     usd,
     models,
   };
-}
-
-/** Forwards every request to api.anthropic.com unchanged. Logs and stores nothing. */
-function startPassThrough(port: number): Promise<http.Server> {
-  const server = http.createServer((request, response) => {
-    const upstream = https.request(
-      { host: "api.anthropic.com", port: 443, method: request.method, path: request.url, headers: { ...request.headers, host: "api.anthropic.com" } },
-      (reply) => { response.writeHead(reply.statusCode ?? 502, reply.headers); reply.pipe(response); },
-    );
-    upstream.on("error", (error) => { response.writeHead(502); response.end(error.message); });
-    request.pipe(upstream);
-  });
-  return new Promise((done) => server.listen(port, "127.0.0.1", () => done(server)));
-}
-
-async function waitForHealth(port: number): Promise<boolean> {
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const up = await new Promise<boolean>((done) => {
-      const request = http.get({ host: "127.0.0.1", port, path: "/mesh/health", timeout: 1000 }, (reply) => {
-        reply.resume();
-        done(reply.statusCode === 200);
-      });
-      request.on("error", () => done(false));
-      request.on("timeout", () => { request.destroy(); done(false); });
-    });
-    if (up) return true;
-    await new Promise((done) => setTimeout(done, 500));
-  }
-  return false;
-}
-
-function stopGroup(child: ChildProcess): void {
-  if (child.pid === undefined) return;
-  // Started detached, so the pid is its own process group: this reaches the
-  // launcher and the runtime it spawned, and nothing this script did not start.
-  try { process.kill(-child.pid, "SIGTERM"); } catch { /* already gone */ }
 }
 
 function ledgerClaim(ledgerDir: string): { rows: number; claimedUsd: number; statuses: string[] } {
