@@ -63,6 +63,8 @@ async function main(): Promise<void> {
       const path = installLaunchAgent();
       launchctl(["unload", path]);
       const loaded = launchctl(["load", "-w", path]);
+      // `load` registers the job; on some systems it does not start it until asked.
+      launchctl(["kickstart", `gui/${process.getuid?.() ?? 501}/${LAUNCH_LABEL}`]);
       const db = openStore();
       logActivity(db, { actor: "human", kind: "launchagent.installed", message: `LaunchAgent ${LAUNCH_LABEL} installed and loaded from ${labRoot()}` });
       console.log(`Installed ${path}${loaded.trim() ? `\n${loaded.trim()}` : ""}\nThe orchestrator now starts at login and is restarted if it stops. Logs: ${autolabHome()}/logs/daemon.log`);
