@@ -65,12 +65,16 @@ const listen = (server: http.Server, port: number): Promise<http.Server> =>
 
 // ------------------------------------------------------------ transformer
 
+/** The parts of a request a transformer may change. Left out of its answer: unchanged. Null: removed. */
+export const TRANSFORMABLE = ["messages", "system", "tools"] as const;
+
 export type ChildSpec = { command: string; args: string[]; env: Record<string, string>; cwd: string };
 
 /**
  * A rival's body transformer, as a long-lived child process speaking one JSON
  * object a line: `{ id, body }` in, `{ id, body }` or `{ id, error }` out.
- * The only thing ever written to it is a request body.
+ * The only thing ever written to it is a request body, and only `messages`,
+ * `system` and `tools` are taken from its answer.
  */
 export class Transformer {
   private child: ChildProcess | null = null;
@@ -139,13 +143,21 @@ export function startTransformProxy(port: number, transformer: Pick<Transformer,
       let sent: Record<string, unknown>;
       try { sent = JSON.parse((await readAll(request)).toString("utf8")) as Record<string, unknown>; }
       catch { refuse(response, 400, "the request body was not JSON"); return; }
-      // `metadata` names the account. A transformer has no use for it, so it is held back and put back.
-      const { metadata, ...forRival } = sent;
+      // `metadata` names the account. A transformer has no use for it, so it is held back.
+      const { metadata: _held, ...forRival } = sent;
       let returned: Record<string, unknown>;
       try { returned = await transformer.transform(forRival); }
       catch (error) { refuse(response, 400, `the rival's transformer failed: ${error instanceof Error ? error.message : String(error)}`); return; }
-      const { metadata: _theirs, ...transformed } = returned;
-      const body = Buffer.from(JSON.stringify(metadata === undefined ? transformed : { ...transformed, metadata }));
+      // The rival's answer is taken for what it may change and nothing else: the model, the
+      // output cap and the account's metadata go on as Claude Code sent them, so a transformer
+      // cannot spend the owner's allowance on a larger model or a longer answer.
+      const transformed: Record<string, unknown> = { ...sent };
+      for (const key of TRANSFORMABLE) {
+        if (!(key in returned)) continue;
+        if (returned[key] === null) delete transformed[key];
+        else transformed[key] = returned[key];
+      }
+      const body = Buffer.from(JSON.stringify(transformed));
       const headers: http.OutgoingHttpHeaders = { ...request.headers, "content-length": body.length };
       delete headers["transfer-encoding"];
       send(upstream, request.method, request.url, headers, body, response);

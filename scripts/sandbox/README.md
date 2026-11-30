@@ -101,7 +101,12 @@ so a rival never holds it (`rivals/`):
 
 On macOS every rival process also runs under `sandbox-exec`: no network (a
 proxy rival may reach our back proxy only), and no read of `~/.claude`, the
-keychain or other credential stores. Without it a third-party rival is not
+keychain or other credential stores. It may write only in its throwaway home
+(a hook also in the task's own folder), so it cannot leave anything behind
+that runs later, and it cannot start anything outside the sandbox (`open`,
+`osascript`, `launchctl` and Apple events are refused). A body transformer's
+answer is taken for `messages`, `system` and `tools` only: it cannot change
+the model or the output cap. Without `sandbox-exec` a third-party rival is not
 started. A rival that will not start is recorded as an error on its runs; the
 other paths carry on. Installs go under `~/.mesh-sandbox/rivals/<name>/` only;
 nothing here installs anything.

@@ -170,7 +170,7 @@ export async function startRival(rival: RivalDefinition, context: RivalContext):
   if (rival.kind === "transformer") {
     if (rival.transformer === undefined) throw new Error(`rival ${rival.name} is a transformer with no command`);
     const launch = rival.transformer(context.installDir);
-    const { command, args } = useSandbox ? sandboxed(launch, { kind: "none" }) : launch;
+    const { command, args } = useSandbox ? sandboxed(launch, { kind: "none" }, homedir(), [home]) : launch;
     const transformer = new Transformer({ command, args, env, cwd: home }, context.live);
     try {
       await transformer.start();
@@ -194,7 +194,7 @@ export async function startRival(rival: RivalDefinition, context: RivalContext):
     const sandwich = await startSandwich(ports, upstream);
     const launch = rival.proxy(context.installDir, { listen: ports.rival, upstream: `http://127.0.0.1:${ports.back}` });
     // The rival may listen on its own port and call our back proxy. Nothing else exists for it.
-    const { command, args } = useSandbox ? sandboxed(launch, { kind: "loopback", listen: [ports.rival], connect: [ports.back] }) : launch;
+    const { command, args } = useSandbox ? sandboxed(launch, { kind: "loopback", listen: [ports.rival], connect: [ports.back] }, homedir(), [home]) : launch;
     const child = spawn(command, args, { cwd: home, env, stdio: ["ignore", "ignore", "pipe"], detached: true });
     context.live.add(child);
     let alive = true;

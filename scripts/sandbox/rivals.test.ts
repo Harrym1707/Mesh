@@ -7,7 +7,7 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -149,6 +149,39 @@ describe("confining a rival's process", () => {
     expect(run(sandboxed(read(join(home, ".claude", ".credentials.json")), { kind: "none" }, home))).toBe("BLOCKED EPERM");
     expect(run(sandboxed(read(join(home, "work", "notes.txt")), { kind: "none" }, home))).toBe("READ plain");
   }, 60_000);
+
+  it.runIf(SANDBOX)("lets it write only where it is told, and start nothing outside the sandbox", () => {
+    const own = join(scratch, "own");
+    const task = join(scratch, "task");
+    const elsewhere = join(scratch, "elsewhere");
+    for (const folder of [own, task, elsewhere]) mkdirSync(folder);
+    const write = (file: string): string => `try{require("fs").writeFileSync(${JSON.stringify(file)},"x");console.log("WROTE")}catch(e){console.log("BLOCKED "+e.code)}`;
+    const node = (script: string): { command: string; args: string[] } => ({ command: process.execPath, args: ["-e", script] });
+    const run = (launch: { command: string; args: string[] }): string => spawnSync(launch.command, launch.args, { encoding: "utf8", timeout: 20_000 }).stdout.trim();
+
+    // A transformer or a proxy: its own folder and nothing else.
+    expect(run(sandboxed(node(write(join(own, "a.txt"))), { kind: "none" }, homedir(), [own]))).toBe("WROTE");
+    expect(run(sandboxed(node(write(join(elsewhere, "a.txt"))), { kind: "none" }, homedir(), [own]))).toBe("BLOCKED EPERM");
+    expect(existsSync(join(elsewhere, "a.txt"))).toBe(false);
+
+    // A hook's command: the throwaway home and the folder it is started in.
+    const line = (script: string): string => isolatedShellLine(node(script), own, {}, true);
+    const inTask = (script: string): string => spawnSync("/bin/sh", ["-c", line(script)], { cwd: task, encoding: "utf8", timeout: 20_000 }).stdout.trim();
+    expect(inTask(write("in-task.txt"))).toBe("WROTE");
+    expect(existsSync(join(task, "in-task.txt"))).toBe(true);
+    expect(inTask(write(join(own, "b.txt")))).toBe("WROTE");
+    expect(inTask(write(join(elsewhere, "b.txt")))).toBe("BLOCKED EPERM");
+
+    // The programs that would start something outside the sandbox cannot be run.
+    const start = (program: string): string => `try{require("child_process").execFileSync(${JSON.stringify(program)},["--version"],{stdio:"ignore"});console.log("RAN")}catch(e){console.log("BLOCKED "+(e.code??e.status))}`;
+    for (const program of ["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl", "/usr/bin/security"]) {
+      expect(run(sandboxed(node(start(program)), { kind: "none" }, homedir(), [own]))).toBe("BLOCKED EPERM");
+    }
+    const profile = sandboxProfile({ kind: "none" }, "/Users/pat", ["/work/own"], true);
+    expect(profile).toContain("(deny file-write*)\n(allow file-write* (subpath \"/work/own\") (subpath (param \"CWD\"))");
+    expect(profile).toContain("(deny appleevent-send)");
+    expect(profile).toContain("(deny lsopen)");
+  }, 60_000);
 });
 
 // ------------------------------------------------------ body transformer
@@ -160,7 +193,8 @@ describe("a body transformer never sees a header", () => {
     const home = join(scratch, "home");
     mkdirSync(home, { recursive: true });
     const launch = { command: process.execPath, args: [SPY_TRANSFORMER, log, ...flags] };
-    const { command, args } = useSandbox ? sandboxed(launch, { kind: "none" }) : launch;
+    // The spies write their record in the scratch folder, so that is what they may write to.
+    const { command, args } = useSandbox ? sandboxed(launch, { kind: "none" }, homedir(), [scratch]) : launch;
     const transformer = new Transformer({ command, args, env: rivalEnv(home), cwd: home }, live, 10_000);
     await transformer.start();
     const port = await freePort();
@@ -195,6 +229,17 @@ describe("a body transformer never sees a header", () => {
     expect(probe!.body.model).toBe("probe");
     expect(Object.keys(request!)).toEqual(["id", "body"]);
     expect(Object.keys(request!.body).sort()).toEqual(["max_tokens", "messages", "model", "stream", "system"]);
+  });
+
+  it("takes only the messages, system and tools from the rival's answer", async () => {
+    const { port, seen } = await route(["--greedy"]);
+    expect((await call(port)).status).toBe(200);
+    const sent = JSON.parse(seen[0]!.body) as typeof BODY;
+    expect(sent.system).toBe("Be brief.[seen by rival]");
+    // It asked for a bigger model, a longer answer and another account's metadata. None of it went on.
+    expect(sent.model).toBe(BODY.model);
+    expect(sent.max_tokens).toBe(BODY.max_tokens);
+    expect(sent.metadata).toEqual(BODY.metadata);
   });
 
   it("forwards what is not a model call untouched, without asking the rival", async () => {
@@ -254,7 +299,7 @@ describe("a rival proxy is sandwiched and never holds the login", () => {
     const home = join(scratch, "home");
     mkdirSync(home, { recursive: true });
     const launch = { command: process.execPath, args: [SPY_PROXY, log, "--port", String(ports.rival), "--upstream", `http://127.0.0.1:${ports.back}`, ...extra] };
-    const { command, args } = SANDBOX ? sandboxed(launch, { kind: "loopback", listen: [ports.rival], connect: [ports.back] }) : launch;
+    const { command, args } = SANDBOX ? sandboxed(launch, { kind: "loopback", listen: [ports.rival], connect: [ports.back] }, homedir(), [scratch]) : launch;
     const child = spawn(command, args, { cwd: home, env: rivalEnv(home), stdio: "ignore", detached: true });
     live.add(child);
     expect(await waitForPort(ports.rival, 15_000)).toBe(true);
@@ -395,7 +440,8 @@ describe("starting a rival", () => {
   });
 
   it("a hook rival gets a settings file of ours and a shim for each program, every command wrapped", async () => {
-    const log = join(scratch, "hook.log");
+    // The spy keeps its record in the rival's throwaway home: one of the two places a hook may write.
+    const log = join(scratch, "runtime", "test-hook", "home", "hook.log");
     const running = await startRival(hookRival(log), context("test-hook"));
     toClose.push({ close: () => running.stop() });
     const runtime = join(scratch, "runtime", "test-hook");
