@@ -73,6 +73,39 @@ times a read, so cache luck swamps any lever. Three things keep it out:
 
 Rows from before these (schema 1) are not read by the report.
 
+## Rival paths
+
+Other people's token-reduction tools can run as extra paths, `rival:<name>`,
+on the same tasks under the same rules (own cache tag, settling call, pairs set
+aside, quality flag), shown beside direct, pass-through and mesh:
+
+```sh
+corepack pnpm sandbox --tasks lean-control --paths passthrough,rival:standin-transform,rival:standin-proxy
+```
+
+The two stand-ins are ours and change nothing; they check each guarded route
+costs what the pass-through costs. No third-party tool is registered yet.
+
+A rival is third-party code and the model calls carry the owner's Claude login,
+so a rival never holds it (`rivals/`):
+
+- **Body transformer**: a child process handed only the JSON body over a pipe.
+  Our proxy keeps the headers and makes the upstream call.
+- **Proxy**: sandwiched. Our front proxy swaps the login for a one-request
+  ticket, the rival forwards to our back proxy, which swaps it back and refuses
+  anything the ticket was not issued for.
+- **Hook**: it has to start inside Claude Code, which needs the real home to be
+  logged in, so the hook's command and every program it makes Claude Code run
+  are wrapped: scrubbed environment, throwaway home.
+- **Prompt**: text added to the system prompt. No code of theirs runs.
+
+On macOS every rival process also runs under `sandbox-exec`: no network (a
+proxy rival may reach our back proxy only), and no read of `~/.claude`, the
+keychain or other credential stores. Without it a third-party rival is not
+started. A rival that will not start is recorded as an error on its runs; the
+other paths carry on. Installs go under `~/.mesh-sandbox/rivals/<name>/` only;
+nothing here installs anything.
+
 ## Add a task
 
 Write `tasks/<name>.ts` exporting a `TaskDefinition` (`id`, `workload`,
