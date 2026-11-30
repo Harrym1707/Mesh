@@ -335,7 +335,7 @@ function phaseReport(phase: Phase, rows: RunRow[], weights: Weights): PhaseRepor
 export function buildReports(rows: Row[], weights: Weights = workloadWeights()): Report[] {
   const builds = new Map<string, Row[]>();
   for (const row of rows) {
-    const key = `${row.mesh.version}\u0000${row.mesh.build}\u0000${row.mesh.policy ?? "unrecorded"}\u0000${row.conditions.tokenReminder}\u0000${row.conditions.cacheTag}`;
+    const key = `${row.mesh.version}\u0000${row.mesh.build}\u0000${row.mesh.policy ?? "unrecorded"}\u0000${row.conditions.tokenReminder}\u0000${row.conditions.cacheTag}\u0000${row.conditions.naive === true}`;
     builds.set(key, [...(builds.get(key) ?? []), row]);
   }
   return [...builds.values()].map((mine) => {
@@ -498,6 +498,7 @@ export function renderReport(report: Report): string {
       `  ${index === 0 ? "Rivals      " : "            "} rival:${rival.name} ${rival.version} (${RIVAL_NOTE[rival.kind] ?? rival.kind}; ${ISOLATION_NOTE[rival.isolation] ?? rival.isolation})`),
     `  Client       ${CONDITION_NOTE.tokenReminder[report.conditions.tokenReminder]}`,
     `               ${report.conditions.cacheTag ? CONDITION_NOTE.tagged : CONDITION_NOTE.untagged}`,
+    ...(report.conditions.naive === true ? ["               naive agent: Claude Code's own cache marks were taken out before every path, as an agent built without prompt caching sends"] : []),
     "  Percentages are the median of paired differences within a round (same task, same phase).",
     "  Negative means MESH is cheaper. \"noise\" means the interquartile range straddles zero.",
     "  Cache read and write are median tokens a run. A pair is set aside, not counted, when one run wrote",

@@ -122,6 +122,15 @@ withhold them; the sandbox's graders decide whether the answers held. It
 cannot be combined with `--installed`. `output-cap` and `unused-tool-removal`
 need parameters and are not supported yet.
 
+## An agent that does not cache
+
+Claude Code marks its own requests for caching, so a cache lever has nothing
+to add on this traffic. `--naive-agent` puts a proxy of ours in front of
+every path that takes the client's `cache_control` marks out of each model
+call, to stand in for an agent built on the API without prompt caching. Its
+runs are reported apart from the others. It cannot be used with the direct
+path; compare against `passthrough`.
+
 ## Add a task
 
 Write `tasks/<name>.ts` exporting a `TaskDefinition` (`id`, `workload`,

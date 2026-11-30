@@ -121,6 +121,8 @@ export type Conditions = {
   tokenReminder: "natural" | "off";
   /** Each path's content carried its own tag, so paths did not share the provider's cache. */
   cacheTag: boolean;
+  /** The client's own cache marks were taken out before every path (`--naive-agent`, see naive.ts). Absent: left in. */
+  naive?: boolean;
 };
 
 /**

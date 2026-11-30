@@ -20,6 +20,7 @@ import {
   DEFAULT_RIVALS_DIR, RIVALS, findRival, isRivalPath, rivalNameOf, startRival,
   type RivalDefinition, type RivalIdentity, type RunningRival,
 } from "./rivals/index.js";
+import { startNaiveFront, type NaiveFront } from "./naive.js";
 import { identifyMesh, isVariantPath, readLedger, startMesh, variantLevers, type MeshTarget, type RunningMesh } from "./mesh.js";
 import { rng } from "./fixtures.js";
 import { TASKS, drawTasks, selectTasks, weightedTasks } from "./tasks/index.js";
@@ -69,13 +70,15 @@ export type RunnerOptions = {
   tokenReminder: "natural" | "off";
   /** Do not tag each path's content, so paths share the provider's cache as they did before. For diagnosis. */
   sharedCache: boolean;
+  /** Take the client's own cache marks out before every path: an agent built without prompt caching. */
+  naiveAgent: boolean;
 };
 
 export function defaultOptions(): RunnerOptions {
   return {
     all: false, perRound: DEFAULT_PER_ROUND, paths: [...ALL_PATHS], rounds: 1, loop: false, maxRunsPerHour: DEFAULT_MAX_RUNS_PER_HOUR,
     claude: "claude", model: DEFAULT_MODEL, out: DEFAULT_OUT, mesh: { kind: "checkout" },
-    toolSearch: true, json: false, dryRun: false, tokenReminder: "natural", sharedCache: false,
+    toolSearch: true, json: false, dryRun: false, tokenReminder: "natural", sharedCache: false, naiveAgent: false,
   };
 }
 
@@ -103,6 +106,8 @@ export const RUN_USAGE = `Usage: corepack pnpm sandbox [options]
                             with hashes for comparing sessions: see sandbox:capture-diff
   --no-token-reminder       pin Claude Code's <total_tokens> reminder off on every path, instead
                             of settling each path with a throwaway call before measuring on it
+  --naive-agent             take Claude Code's own cache marks out before every path, to stand in
+                            for an agent built without prompt caching (not with the direct path)
   --shared-cache            diagnosis: do not tag each path's content (paths then share a cache)
   --json                    print the final report as JSON only
 `;
@@ -156,6 +161,7 @@ export function parseRunnerArgs(argv: string[]): RunnerOptions {
     else if (key === "--capture") options.capture = resolve(value());
     else if (key === "--no-token-reminder") options.tokenReminder = "off";
     else if (key === "--shared-cache") options.sharedCache = true;
+    else if (key === "--naive-agent") options.naiveAgent = true;
     else if (key === "--json") options.json = true;
     else throw new Error(`Unknown option ${key}.\n\n${RUN_USAGE}`);
   }
@@ -406,6 +412,8 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
   // paths and left alone on the direct one.
   const proxyEnv: Record<string, string> = options.toolSearch ? { ENABLE_TOOL_SEARCH: "true" } : {};
   const pathEnv: Record<string, Record<string, string>> = { direct: {}, passthrough: {}, mesh: {} };
+  // With --naive-agent, the address of the cache-mark-removing proxy in front of a path; otherwise nothing.
+  let naive: (path: PathName) => Record<string, string> = () => ({});
   const proxy: { mesh: RunningMesh | null } = { mesh: null };
   // The proxy address goes into the child's environment only. Nothing here
   // writes ~/.claude/settings.json; the hash check below proves it.
@@ -460,6 +468,25 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
     }
   }
 
+  // --naive-agent: a proxy of ours in front of every path takes the client's cache marks out.
+  const naiveFronts: NaiveFront[] = [];
+  if (options.naiveAgent) {
+    if (options.paths.includes("direct")) throw new Error("--naive-agent cannot be used with the direct path: every path goes through a proxy of ours that removes the cache marks. Compare against passthrough.");
+    const behind: Record<string, string> = {};
+    const frontOf: Record<string, string> = {};
+    for (const path of options.paths) {
+      const address = pathEnv[path]?.ANTHROPIC_BASE_URL;
+      if (address === undefined) continue; // a rival that did not start
+      behind[path] = address;
+      // Asked on every request: MESH may be restarted on another port.
+      const front = await startNaiveFront(await freePort(), () => (path === "mesh" && proxy.mesh !== null ? proxy.mesh.url : behind[path]!));
+      frontOf[path] = front.url;
+      naiveFronts.push(front);
+      cleanup.rivals.push(front);
+    }
+    naive = (path): Record<string, string> => (frontOf[path] !== undefined ? { ANTHROPIC_BASE_URL: frontOf[path]! } : {});
+  }
+
   const budget = new HourlyBudget(options.maxRunsPerHour, () => deps.now().getTime(), deps.sleep);
   const invocation = `${deps.now().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}-${randomBytes(2).toString("hex")}`;
   const write = (row: Row): void => {
@@ -467,7 +494,7 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
     deps.onRow?.(row);
   };
 
-  const conditions = { tokenReminder: options.tokenReminder, cacheTag: !options.sharedCache };
+  const conditions = { tokenReminder: options.tokenReminder, cacheTag: !options.sharedCache, ...(options.naiveAgent ? { naive: true } : {}) };
   // The path the last claude session of ours ran on: Claude Code's next
   // session still behaves as on that one (see SETTLE_STEP).
   let settledOn: PathName | null = null;
@@ -524,7 +551,7 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
           let settleLimit: string | null = null;
           if (options.tokenReminder === "natural" && settledOn !== path) {
             const settled = await runStep(
-              options.claude, { model: options.model, workdir, step: SETTLE_STEP, resume: null, persistSession: false }, pathEnv[path] ?? {}, cleanup.live,
+              options.claude, { model: options.model, workdir, step: SETTLE_STEP, resume: null, persistSession: false }, { ...(pathEnv[path] ?? {}), ...naive(path) }, cleanup.live,
             );
             if (settled.kind === "limit") settleLimit = settled.message;
           }
@@ -534,7 +561,7 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
           const result = settleLimit !== null
             ? { kind: "limit" as const, message: settleLimit }
             : await attempt(
-              task, workdir, options, pathEnv[path] ?? {}, cleanup, deps.price, tag,
+              task, workdir, options, { ...(pathEnv[path] ?? {}), ...naive(path) }, cleanup, deps.price, tag,
               rival === undefined ? undefined : {
                 ...(rival.running.prompt !== undefined ? { prompt: rival.running.prompt } : {}),
                 ...(rival.running.settingsFile !== undefined ? { settingsFile: rival.running.settingsFile } : {}),
@@ -607,6 +634,11 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
   if (!settingsUntouched && stopped !== "settings-changed") {
     stopped = "settings-changed";
     message = "~/.claude/settings.json changed while the sandbox was running. The sandbox does not write it; investigate.";
+  }
+  if (options.naiveAgent) {
+    const requests = naiveFronts.reduce((sum, front) => sum + front.stats.requests, 0);
+    const marks = naiveFronts.reduce((sum, front) => sum + front.stats.marksRemoved, 0);
+    deps.log(`  naive agent: ${marks} cache mark${marks === 1 ? "" : "s"} taken out of ${requests} model call${requests === 1 ? "" : "s"}`);
   }
   return { runs, limits, stopped, message, mesh, settingsUntouched, out: options.out };
 }
