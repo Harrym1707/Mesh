@@ -47,4 +47,16 @@ describe("anthropicCacheableMinimumTokens", () => {
     expect(anthropicCacheableMinimumTokens("Claude-Haiku-3")).toBe(2048);
     expect(anthropicCacheableMinimumTokens("CLAUDE-HAIKU-5-5")).toBe(2048);
   });
+
+  it("is the documented higher minimum for the models that have one", () => {
+    expect(anthropicCacheableMinimumTokens("claude-haiku-4-5")).toBe(4096);
+    expect(anthropicCacheableMinimumTokens("claude-haiku-4-5-20251001")).toBe(4096);
+    expect(anthropicCacheableMinimumTokens("claude-opus-4-5-20251101")).toBe(4096);
+    expect(anthropicCacheableMinimumTokens("claude-opus-4-6")).toBe(4096);
+    expect(anthropicCacheableMinimumTokens("claude-opus-4-7")).toBe(2048);
+    expect(anthropicCacheableMinimumTokens("claude-mythos-preview")).toBe(2048);
+    // Neighbours keep their class default.
+    expect(anthropicCacheableMinimumTokens("claude-opus-4-8")).toBe(1024);
+    expect(anthropicCacheableMinimumTokens("claude-opus-4-1")).toBe(1024);
+  });
 });
