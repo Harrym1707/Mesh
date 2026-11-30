@@ -269,7 +269,8 @@ export class Cleanup {
     }
     if (this.root !== null) {
       removeSessionFolders(this.root);
-      rmSync(this.root, { recursive: true, force: true });
+      // A MESH that was just told to stop may still be writing its ledger: try again rather than fail the run.
+      rmSync(this.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   }
 }
