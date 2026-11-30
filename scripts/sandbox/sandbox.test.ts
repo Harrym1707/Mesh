@@ -16,7 +16,7 @@ import { REPO, freePort, startPassThrough, type Exchange } from "../lib/claude-h
 import { captureTo, digestRequest, redactBody, redactHeaders, redactText, responseText, usageFromResponse } from "./capture.js";
 import { captureDiff, firstDifference, readSessions } from "./capture-diff.js";
 import { SETTLE_STEP, claudeArgs, claudeEnv, readOutcome, tagLine } from "./claude.js";
-import { readLedger } from "./mesh.js";
+import { isVariantPath, readLedger, startMesh, variantLevers, variantPolicy } from "./mesh.js";
 import { random, rng } from "./fixtures.js";
 import { buildReports, cacheStateDiffers, compare, filterRows, median, quantile, readRows, readRunsFile, renderReport, reportText } from "./report.js";
 import {
@@ -1442,6 +1442,55 @@ describe("MESH's ledger", () => {
     expect(rows.filter((written) => written.path === "direct").every((written) => written.meshLedger === undefined)).toBe(true);
     // Nothing was added to the ledger during these runs, and what was there before is not counted.
     expect(rows.filter((written) => written.path === "mesh").map((written) => written.meshLedger)).toEqual([{ requests: 0, levers: {} }, { requests: 0, levers: {} }]);
+  }, 60_000);
+});
+
+describe("MESH with a lever switched on (mesh+<lever>)", () => {
+  it("names real levers only, and writes the default policy plus those levers", () => {
+    expect(isVariantPath("mesh+cache-ttl-1h")).toBe(true);
+    expect(isVariantPath("mesh")).toBe(false);
+    expect(isVariantPath("mesh+")).toBe(false);
+    expect(variantLevers("mesh+cache-ttl-1h+tool-result-json-compaction")).toEqual(["cache-ttl-1h", "tool-result-json-compaction"]);
+    expect(() => variantLevers("mesh+make-it-cheaper")).toThrow(/no lever called make-it-cheaper/);
+    expect(() => variantLevers("mesh+output-cap")).toThrow(/needs parameters/);
+    expect(() => variantLevers("mesh+cache-prefix-repair")).toThrow(/already in the default policy/);
+    expect(() => parseRunnerArgs(["--paths", "mesh+nope"])).toThrow(/no lever called nope/);
+    expect(parseRunnerArgs(["--paths", "passthrough,mesh,mesh+cache-ttl-1h"]).paths).toEqual(["passthrough", "mesh", "mesh+cache-ttl-1h"]);
+
+    const policy = variantPolicy(["cache-ttl-1h"], "2026-11-30T00:00:00.000Z");
+    expect(policy.levers.map((lever) => lever.lever)).toEqual(["tool-schema-compaction", "duplicate-context-removal", "cache-prefix-repair", "cache-ttl-1h"]);
+    // Written as lossless so MESH's gate does not withhold it: the sandbox's graders are the judge here.
+    expect(policy.levers.at(-1)).toEqual({ lever: "cache-ttl-1h", class: "lossless" });
+  });
+
+  it("is never started against this machine's own policy", async () => {
+    await expect(startMesh({ kind: "installed" }, join(scratch, "ledger"), new Set(), undefined, ["cache-ttl-1h"])).rejects.toThrow(/cannot be used with --installed/);
+  });
+
+  it("is a second MESH with its own ledger, compared with the pass-through and with default MESH", async () => {
+    const { claude } = stub({ replies: [{ match: "capital city of Australia", reply: "Canberra" }] });
+    const started: Array<{ ledgerDir: string; levers: string[] | undefined }> = [];
+    const cleanup = new Cleanup();
+    try {
+      await runSandbox(
+        options(claude, { tasks: ["lean-control"], paths: ["passthrough", "mesh", "mesh+cache-ttl-1h"] }), cleanup,
+        fakeDeps({
+          startMesh: async (_target, ledgerDir, _live, _upstream, levers) => {
+            started.push({ ledgerDir, levers });
+            mkdirSync(ledgerDir, { recursive: true });
+            return { url: FAKE_MESH_URL, stop: () => {}, healthy: async () => true, ledgerDir };
+          },
+        }),
+      );
+    } finally { cleanup.run(); }
+    expect(started.map((one) => one.levers)).toEqual([undefined, ["cache-ttl-1h"]]);
+    expect(started[0]!.ledgerDir).not.toBe(started[1]!.ledgerDir);
+    const rows = readRows(join(scratch, "out", "runs.jsonl")) as RunRow[];
+    expect(rows.filter((written) => written.path === "mesh+cache-ttl-1h").map((written) => written.meshLedger)).toEqual([{ requests: 0, levers: {} }, { requests: 0, levers: {} }]);
+    expect(rows.every((written) => written.rival === undefined)).toBe(true);
+    const text = buildReports(rows).map((report) => renderReport(report)).join("\n");
+    expect(text).toContain("mesh+cache-ttl-1h against pass-through");
+    expect(text).toContain("mesh+cache-ttl-1h against mesh");
   }, 60_000);
 });
 

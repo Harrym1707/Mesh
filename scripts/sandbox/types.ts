@@ -4,8 +4,11 @@
 
 /** How a request reaches the provider. */
 export type BuiltInPath = "direct" | "passthrough" | "mesh";
-/** A built-in path, or a rival: another tool on the same tasks, named `rival:<name>` (see rivals/). */
-export type PathName = BuiltInPath | `rival:${string}`;
+/**
+ * A built-in path; a rival, another tool on the same tasks, named `rival:<name>` (see rivals/); or
+ * MESH with extra levers switched on, named `mesh+<lever>[+<lever>]` (see mesh.ts).
+ */
+export type PathName = BuiltInPath | `rival:${string}` | `mesh+${string}`;
 export const ALL_PATHS: readonly BuiltInPath[] = ["direct", "passthrough", "mesh"];
 
 /** `first` is the run on a fresh working directory; `repeat` follows it at once, so the prompt cache is warm. */

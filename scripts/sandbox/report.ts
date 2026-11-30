@@ -127,6 +127,9 @@ export type RivalBlock = {
   qualityRegression: boolean;
   /** Requests of the rival's own making that our back proxy refused. */
   refused: number;
+  /** Only for a `mesh+…` path: against default MESH, and what MESH's ledger says acted on its runs. */
+  vsMesh?: Comparison;
+  ledger?: { requests: number; levers: Record<string, number> };
 };
 
 export type Block = {
@@ -232,6 +235,18 @@ export function cacheStateDiffers(mesh: RunRow, other: RunRow, price: Pricer = p
 }
 
 /** Pair MESH with another path on the same task in the same round, and summarise the differences. */
+/** From MESH's own ledger, over one path's runs: requests it handled and how often each lever acted. */
+function ledgerOf(rows: RunRow[], path: string): { requests: number; levers: Record<string, number> } {
+  const levers: Record<string, number> = {};
+  let requests = 0;
+  for (const row of rows) {
+    if (row.path !== path || row.meshLedger === undefined) continue;
+    requests += row.meshLedger.requests;
+    for (const [lever, times] of Object.entries(row.meshLedger.levers)) levers[lever] = (levers[lever] ?? 0) + times;
+  }
+  return { requests, levers };
+}
+
 export function compare(rows: RunRow[], other: PathName, price: Pricer = publishedPrice, subject: PathName = "mesh"): Comparison {
   const key = (row: RunRow): string => `${row.round}\u0000${row.draw ?? 0}\u0000${row.task}`;
   const others = new Map<string, RunRow>();
@@ -286,15 +301,10 @@ function block(workload: string, rows: RunRow[], weights: Weights): Block {
       vsPassthrough: compare(rows, "passthrough", publishedPrice, path as PathName),
       qualityRegression: mine !== null && directRate !== null && mine < directRate,
       refused: rows.reduce((sum, row) => sum + (row.path === path ? row.rival?.refused ?? 0 : 0), 0),
+      ...(path.startsWith("mesh+") ? { vsMesh: compare(rows, "mesh", publishedPrice, path as PathName), ledger: ledgerOf(rows, path) } : {}),
     };
   });
-  const meshLevers: Record<string, number> = {};
-  let meshRequests = 0;
-  for (const row of rows) {
-    if (row.path !== "mesh" || row.meshLedger === undefined) continue;
-    meshRequests += row.meshLedger.requests;
-    for (const [lever, times] of Object.entries(row.meshLedger.levers)) meshLevers[lever] = (meshLevers[lever] ?? 0) + times;
-  }
+  const { requests: meshRequests, levers: meshLevers } = ledgerOf(rows, "mesh");
   return {
     workload,
     weight: weights.byWorkload[workload] ?? null,
@@ -443,11 +453,17 @@ function blockLines(item: Block, totalWeight: number): string[] {
   for (const rival of item.rivals) {
     if (direct.runs > 0) lines.push(comparisonLine(`${rival.path} against direct`, rival.vsDirect, rival.path, labelWidth));
     if (passthrough.runs > 0) lines.push(comparisonLine(`${rival.path} against pass-through`, rival.vsPassthrough, rival.path, labelWidth));
+    if (rival.vsMesh !== undefined && mesh.runs > 0) lines.push(comparisonLine(`${rival.path} against mesh`, rival.vsMesh, rival.path, labelWidth));
     if (rival.refused > 0) lines.push(`    ${rival.path} made ${rival.refused} request${rival.refused === 1 ? "" : "s"} of its own that were refused (no credential was attached)`);
   }
   if (item.meshRequests > 0) {
     const acted = Object.entries(item.meshLevers).sort((left, right) => right[1] - left[1]).map(([lever, times]) => `${lever} on ${times}`).join(", ");
     lines.push(`    MESH levers that acted     ${acted !== "" ? acted : "none"}, of ${item.meshRequests} request${item.meshRequests === 1 ? "" : "s"} (from MESH's ledger)`);
+  }
+  for (const rival of item.rivals) {
+    if (rival.ledger === undefined || rival.ledger.requests === 0) continue;
+    const acted = Object.entries(rival.ledger.levers).sort((left, right) => right[1] - left[1]).map(([lever, times]) => `${lever} on ${times}`).join(", ");
+    lines.push(`    ${rival.path} levers that acted     ${acted !== "" ? acted : "none"}, of ${rival.ledger.requests} request${rival.ledger.requests === 1 ? "" : "s"}`);
   }
   if (item.qualityRegression) {
     lines.push(`    !!! QUALITY REGRESSION: MESH passed ${mesh.passed}/${mesh.runs}, direct ${direct.passed}/${direct.runs}. Whatever it saved, this is a failure.`);

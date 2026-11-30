@@ -20,7 +20,7 @@ import {
   DEFAULT_RIVALS_DIR, RIVALS, findRival, isRivalPath, rivalNameOf, startRival,
   type RivalDefinition, type RivalIdentity, type RunningRival,
 } from "./rivals/index.js";
-import { identifyMesh, readLedger, startMesh, type MeshTarget, type RunningMesh } from "./mesh.js";
+import { identifyMesh, isVariantPath, readLedger, startMesh, variantLevers, type MeshTarget, type RunningMesh } from "./mesh.js";
 import { rng } from "./fixtures.js";
 import { TASKS, drawTasks, selectTasks, weightedTasks } from "./tasks/index.js";
 import {
@@ -128,8 +128,9 @@ export function parseRunnerArgs(argv: string[]): RunnerOptions {
       const paths = value().split(",").map((path) => path.trim()).filter((path) => path !== "");
       for (const path of paths) {
         if (isRivalPath(path)) { findRival(rivalNameOf(path)); continue; } // fail now on a rival that does not exist
+        if (isVariantPath(path)) { variantLevers(path); continue; } // and on a lever that does not exist
         if (!(ALL_PATHS as readonly string[]).includes(path)) {
-          throw new Error(`No path is called ${path}. Paths: ${ALL_PATHS.join(", ")}, and rival:<name> for ${RIVALS.map((rival) => rival.name).join(", ")}.`);
+          throw new Error(`No path is called ${path}. Paths: ${ALL_PATHS.join(", ")}, and rival:<name> for ${RIVALS.map((rival) => rival.name).join(", ")}, and mesh+<lever> for MESH with a lever switched on.`);
         }
       }
       if (paths.length === 0) throw new Error("--paths needs at least one path.");
@@ -199,7 +200,7 @@ export type RunnerDeps = {
   random?: () => number;
   price?: Pricer;
   /** Replaced in tests, where no MESH is started. */
-  startMesh: (target: MeshTarget, ledgerDir: string, live: Set<ChildProcess>, upstream?: string) => Promise<RunningMesh>;
+  startMesh: (target: MeshTarget, ledgerDir: string, live: Set<ChildProcess>, upstream?: string, levers?: string[]) => Promise<RunningMesh>;
   identifyMesh: (target: MeshTarget) => MeshIdentity;
   /** The rivals a `rival:<name>` path may name, where their installs live, and how one is started. */
   rivals: readonly RivalDefinition[];
@@ -428,6 +429,16 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
   };
   if (options.paths.includes("mesh")) await bringUpMesh();
 
+  // MESH with extra levers switched on: one more MESH per `mesh+…` path, each in an empty home of its own.
+  const variants = new Map<string, RunningMesh>();
+  for (const [index, path] of options.paths.entries()) {
+    if (!isVariantPath(path)) continue;
+    const running = await deps.startMesh(options.mesh, join(root, "variants", String(index), "ledger"), cleanup.live, undefined, variantLevers(path));
+    cleanup.rivals.push(running);
+    variants.set(path, running);
+    pathEnv[path] = { ANTHROPIC_BASE_URL: running.url, ...proxyEnv };
+  }
+
   // Rivals: other tools as extra paths. One that cannot be started is not a
   // reason to stop; its runs are recorded as errors and the other paths go on.
   const rivals = new Map<string, { running: RunningRival } | { failed: string; identity: RivalIdentity }>();
@@ -518,7 +529,7 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
             if (settled.kind === "limit") settleLimit = settled.message;
           }
           settledOn = path;
-          const ledgerDir = path === "mesh" ? proxy.mesh?.ledgerDir : undefined;
+          const ledgerDir = path === "mesh" ? proxy.mesh?.ledgerDir : variants.get(path)?.ledgerDir;
           const ledgerFrom = ledgerDir !== undefined ? readLedger(ledgerDir).lines : 0;
           const result = settleLimit !== null
             ? { kind: "limit" as const, message: settleLimit }

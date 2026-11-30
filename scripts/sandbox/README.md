@@ -111,6 +111,17 @@ started. A rival that will not start is recorded as an error on its runs; the
 other paths carry on. Installs go under `~/.mesh-sandbox/rivals/<name>/` only;
 nothing here installs anything.
 
+## A lever that is off by default
+
+`--paths passthrough,mesh,mesh+cache-ttl-1h` adds a second MESH with that
+lever switched on: its own empty home, the default policy plus the named
+levers (`mesh+a+b` for two). The report compares it with the pass-through and
+with default MESH, and says from its ledger which levers acted. The levers
+are written into its policy as "lossless" so MESH's own gate does not
+withhold them; the sandbox's graders decide whether the answers held. It
+cannot be combined with `--installed`. `output-cap` and `unused-tool-removal`
+need parameters and are not supported yet.
+
 ## Add a task
 
 Write `tasks/<name>.ts` exporting a `TaskDefinition` (`id`, `workload`,

@@ -10,12 +10,21 @@
  * shows is what a fresh install does, whatever this machine's ~/.mesh holds.
  * Only `--installed` runs against the real home, and so against the policy
  * installed there; the report says which.
+ *
+ * A path named `mesh+<lever>[+<lever>]` is a second MESH, started the same way
+ * in an empty home of its own, with those levers added to the default policy.
+ * This is how a lever that is off by default is judged: on the same tasks, in
+ * the same rounds, beside the plain pass-through and default MESH. The levers
+ * are written as class "lossless" so MESH's own gate does not withhold them;
+ * that is a statement about this file, not about the lever. Here the sandbox's
+ * graders are the judge of whether a lever changed the answers.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { REPO, cleanEnv, freePort, stopGroup, waitForHealth } from "../lib/claude-harness.js";
+import { defaultPolicy, knownLeverIds } from "../../packages/sdk-js/src/theo-policy.js";
 import type { MeshIdentity } from "./types.js";
 
 export type MeshTarget =
@@ -88,13 +97,39 @@ export function policyOf(target: MeshTarget): "default" | "installed" {
   return target.kind === "installed" ? "installed" : "default";
 }
 
+export const VARIANT_PREFIX = "mesh+";
+export const isVariantPath = (path: string): path is `mesh+${string}` => path.startsWith(VARIANT_PREFIX) && path.length > VARIANT_PREFIX.length;
+
+/** Levers that do nothing without parameters the path name cannot carry. */
+const NEEDS_PARAMETERS = new Set(["output-cap", "unused-tool-removal"]);
+
+/** The levers a `mesh+…` path names, checked against the levers this checkout's MESH knows. */
+export function variantLevers(path: string): string[] {
+  const levers = [...new Set(path.slice(VARIANT_PREFIX.length).split("+").map((lever) => lever.trim()).filter((lever) => lever !== ""))];
+  if (levers.length === 0) throw new Error(`${path} names no lever. Levers: ${knownLeverIds().join(", ")}.`);
+  const inDefault = new Set(defaultPolicy("local", "").levers.map((lever) => lever.lever));
+  for (const lever of levers) {
+    if (!knownLeverIds().includes(lever)) throw new Error(`MESH has no lever called ${lever}. Levers: ${knownLeverIds().join(", ")}.`);
+    if (NEEDS_PARAMETERS.has(lever)) throw new Error(`The lever ${lever} needs parameters, which a path name cannot carry yet.`);
+    if (inDefault.has(lever)) throw new Error(`The lever ${lever} is already in the default policy: the mesh path has it.`);
+  }
+  return levers;
+}
+
+/** The policy file a `mesh+…` path starts with: the default policy plus the named levers. */
+export function variantPolicy(levers: string[], at: string): ReturnType<typeof defaultPolicy> {
+  const policy = defaultPolicy("local", at);
+  return { ...policy, levers: [...policy.levers, ...levers.map((lever) => ({ lever, class: "lossless" as const }))] };
+}
+
 export type RunningMesh = { url: string; stop(): void; healthy(): Promise<boolean>; ledgerDir?: string };
 
 /**
  * Start MESH on a free port as `real-bill` does: never wired into Claude Code
  * (`--no-install`), never optimising (`--no-theo`), ledger in a folder of ours.
  */
-export async function startMesh(target: MeshTarget, ledgerDir: string, live: Set<ChildProcess>, upstream?: string): Promise<RunningMesh> {
+export async function startMesh(target: MeshTarget, ledgerDir: string, live: Set<ChildProcess>, upstream?: string, levers?: string[]): Promise<RunningMesh> {
+  if (levers !== undefined && policyOf(target) !== "default") throw new Error("A mesh+… path cannot be used with --installed: it would rewrite this machine's own policy.");
   const { command, prefix, cwd } = launch(target);
   const port = await freePort();
   // --no-theo is not optional here. See the note at the top of this file.
@@ -108,6 +143,11 @@ export async function startMesh(target: MeshTarget, ledgerDir: string, live: Set
     const home = join(dirname(ledgerDir), "mesh-home");
     mkdirSync(home, { recursive: true });
     extra.HOME = home;
+    if (levers !== undefined) {
+      // MESH starts from a policy file it finds; this one is the default plus the levers under test.
+      mkdirSync(join(home, ".mesh"), { recursive: true });
+      writeFileSync(join(home, ".mesh", "theo-policy.json"), `${JSON.stringify(variantPolicy(levers, new Date().toISOString()), null, 2)}\n`);
+    }
   }
   const child = spawn(command, args, { cwd, env: cleanEnv(extra), stdio: "ignore", detached: true });
   live.add(child);
