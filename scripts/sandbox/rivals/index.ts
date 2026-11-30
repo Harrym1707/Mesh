@@ -29,7 +29,7 @@
  */
 import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,6 +52,8 @@ export type HookSetup = {
   hooks: Record<string, unknown>;
   /** Programs the hook makes Claude Code run, by the name it will call them. Each gets an isolating shim on PATH. */
   programs?: Record<string, Launch>;
+  /** Permission rules this path adds, so a rewritten command is allowed as the original was (e.g. `Bash(tool:*)`). */
+  allow?: string[];
 };
 
 export type RivalDefinition = {
@@ -108,7 +110,11 @@ export type RivalContext = {
   useSandbox?: boolean;
 };
 
-const STANDIN = join(dirname(fileURLToPath(import.meta.url)), "standin");
+const HERE = dirname(fileURLToPath(import.meta.url));
+const STANDIN = join(HERE, "standin");
+const ADAPTERS = join(HERE, "adapters");
+
+const readOr = (file: string, otherwise: string): string => { try { return readFileSync(file, "utf8"); } catch { return otherwise; } };
 
 /**
  * The rivals the runner knows. The two stand-ins are ours: a transformer and a
@@ -135,6 +141,39 @@ export const RIVALS: readonly RivalDefinition[] = [
     version: () => "1.0.0",
     proxy: (_dir, ports) => ({ command: process.execPath, args: [join(STANDIN, "proxy.mjs"), "--port", String(ports.listen), "--upstream", ports.upstream] }),
   },
+  // Third-party tools. Each is installed by hand under ~/.mesh-sandbox/rivals/<name>/ (README: "Rivals").
+  {
+    name: "headroom",
+    kind: "transformer",
+    description: "Headroom's compression library (PyPI headroom-ai) on the request's messages, with its defaults and no network.",
+    missing: (dir) => notInstalled(dir, "venv/bin/python"),
+    version: (dir) => /^headroom-ai==(.+)$/m.exec(readOr(join(dir, "installed.txt"), ""))?.[1] ?? "unknown",
+    // Its own switches for "make no connection of your own". The sandbox denies the network regardless.
+    env: { HEADROOM_OFFLINE: "1", HEADROOM_BEACON: "off", HEADROOM_UPDATE_CHECK: "off", HEADROOM_TELEMETRY: "off", HF_HUB_OFFLINE: "1" },
+    transformer: (dir) => ({ command: join(dir, "venv", "bin", "python"), args: ["-I", join(ADAPTERS, "headroom-adapter.py")] }),
+  },
+  {
+    name: "rtk",
+    kind: "hook",
+    description: "RTK (Homebrew core rtk): a hook that rewrites shell commands to run through rtk, which filters their output.",
+    missing: (dir) => notInstalled(dir, "bin/rtk"),
+    version: (dir) => { try { return String((JSON.parse(readFileSync(join(dir, "sbom.spdx.json"), "utf8")) as { packages: Array<{ versionInfo: string }> }).packages[0]!.versionInfo); } catch { return "unknown"; } },
+    env: { RTK_TELEMETRY_DISABLED: "1" },
+    hook: (dir, wrap) => ({
+      hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: wrap({ command: process.execPath, args: [join(ADAPTERS, "rtk-hook.mjs"), join(dir, "bin", "rtk")] }) }] }] },
+      programs: { rtk: { command: join(dir, "bin", "rtk"), args: [] } },
+      allow: ["Bash(rtk:*)"],
+    }),
+  },
+  {
+    name: "caveman",
+    kind: "prompt",
+    description: "caveman's skill text (one file from its repository) added to the system prompt: terse answers.",
+    missing: (dir) => notInstalled(dir, "SKILL.md"),
+    version: (dir) => readOr(join(dir, "VERSION"), "unknown").trim().split(/\s+/)[0] || "unknown",
+    // The skill's body, without the front matter that only names and describes it.
+    prompt: (dir) => readFileSync(join(dir, "SKILL.md"), "utf8").replace(/^---\n[\s\S]*?\n---\n/, "").trim(),
+  },
 ];
 
 export function findRival(name: string, all: readonly RivalDefinition[] = RIVALS): RivalDefinition {
@@ -147,6 +186,19 @@ const stopGroup = (child: ChildProcess, live: Set<ChildProcess>): void => {
   if (child.pid !== undefined) { try { process.kill(-child.pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch { /* gone */ } } }
   live.delete(child);
 };
+
+/**
+ * An adapter of ours may leave `stats.jsonl` in the rival's throwaway home: what the tool did to
+ * each request or command. The home is removed with the run, so the lines are kept beside the
+ * install, where "did it act at all?" can be answered afterwards.
+ */
+export const STATS_FILE = "last-run-stats.jsonl";
+function keepStats(home: string, installDir: string): void {
+  try {
+    const lines = readFileSync(join(home, "stats.jsonl"), "utf8");
+    if (existsSync(installDir)) appendFileSync(join(installDir, STATS_FILE), lines);
+  } catch { /* nothing was recorded */ }
+}
 
 /**
  * Start a rival. Throws with the reason when it cannot be started; the runner
@@ -180,7 +232,7 @@ export async function startRival(rival: RivalDefinition, context: RivalContext):
         identity: identity(boxed),
         env: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}` },
         refused: () => 0,
-        stop: () => { transformer.stop(); server.close(); server.closeAllConnections(); },
+        stop: () => { transformer.stop(); server.close(); server.closeAllConnections(); keepStats(home, context.installDir); },
       };
     } catch (error) {
       transformer.stop();
@@ -229,7 +281,8 @@ export async function startRival(rival: RivalDefinition, context: RivalContext):
   const wrap = (launch: Launch): string => isolatedShellLine(launch, home, rival.env ?? {}, useSandbox);
   const setup = rival.hook(context.installDir, wrap);
   const settingsFile = join(context.runtimeDir, "settings.json");
-  writeFileSync(settingsFile, `${JSON.stringify({ hooks: setup.hooks }, null, 2)}\n`);
+  const settings = { hooks: setup.hooks, ...(setup.allow !== undefined ? { permissions: { allow: setup.allow } } : {}) };
+  writeFileSync(settingsFile, `${JSON.stringify(settings, null, 2)}\n`);
   // A hook that rewrites a command to `tool …` makes Claude Code's own shell run `tool`.
   // A shim of that name, first on PATH, makes that run isolated too.
   const bin = join(context.runtimeDir, "bin");
@@ -244,6 +297,7 @@ export async function startRival(rival: RivalDefinition, context: RivalContext):
     identity: identity(boxed),
     env: { ...base.env, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
     settingsFile,
+    stop: () => { base.stop(); keepStats(home, context.installDir); },
   };
 }
 

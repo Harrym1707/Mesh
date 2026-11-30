@@ -385,8 +385,21 @@ describe("starting a rival", () => {
     expect(isRivalPath("rival:")).toBe(false);
     expect(isRivalPath("mesh")).toBe(false);
     expect(rivalNameOf("rival:standin-proxy")).toBe("standin-proxy");
-    expect(RIVALS.map((rival) => `${rival.name}:${rival.kind}`)).toEqual(["standin-transform:transformer", "standin-proxy:proxy"]);
+    expect(RIVALS.map((rival) => `${rival.name}:${rival.kind}`)).toEqual(["standin-transform:transformer", "standin-proxy:proxy", "headroom:transformer", "rtk:hook", "caveman:prompt"]);
     expect(() => findRival("nope")).toThrow(/No rival is called nope. Rivals: standin-transform, standin-proxy/);
+    // The third-party tools are found only in their install folders, and say so when they are not there.
+    const empty = join(scratch, "no-installs");
+    for (const name of ["headroom", "rtk", "caveman"]) {
+      const rival = findRival(name);
+      expect(rival.ours).toBeUndefined();
+      expect(rival.missing(join(empty, name))).toMatch(/^not installed: /);
+      expect(rival.version(join(empty, name))).toBe("unknown");
+    }
+    // RTK's hook is ours and wrapped, its program is shimmed, and the rewritten command gets an allow rule.
+    const setup = findRival("rtk").hook!("/installs/rtk", (launch) => `WRAPPED ${launch.command} ${launch.args.join(" ")}`);
+    expect(JSON.stringify(setup.hooks)).toMatch(/WRAPPED .*rtk-hook\.mjs \/installs\/rtk\/bin\/rtk/);
+    expect(setup.programs).toEqual({ rtk: { command: "/installs/rtk/bin/rtk", args: [] } });
+    expect(setup.allow).toEqual(["Bash(rtk:*)"]);
   });
 
   it("runs both stand-ins end to end: the request arrives unchanged, with the login, through either guarded route", async () => {
