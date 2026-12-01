@@ -1464,6 +1464,17 @@ describe("MESH with a lever switched on (mesh+<lever>)", () => {
     expect(policy.levers.at(-1)).toEqual({ lever: "cache-ttl-1h", class: "lossless" });
   });
 
+  it("carries a lever's numeric parameters after @", () => {
+    const path = "mesh+tool-schema-description-trim@maximumDescriptionTokens=100";
+    expect(variantLevers(path)).toEqual(["tool-schema-description-trim@maximumDescriptionTokens=100"]);
+    expect(variantPolicy(variantLevers(path), "2026-12-01T00:00:00.000Z").levers.at(-1))
+      .toEqual({ lever: "tool-schema-description-trim", class: "lossless", params: { maximumDescriptionTokens: 100 } });
+    expect(parseRunnerArgs(["--paths", `passthrough,${path}`]).paths).toEqual(["passthrough", path]);
+    expect(() => variantLevers("mesh+tool-schema-description-trim@maximumDescriptionTokens")).toThrow(/name=number/);
+    expect(() => variantLevers("mesh+tool-schema-description-trim@maximumDescriptionTokens=lots")).toThrow(/name=number/);
+    expect(() => variantLevers("mesh+nope@x=1")).toThrow(/no lever called nope/);
+  });
+
   it("is never started against this machine's own policy", async () => {
     await expect(startMesh({ kind: "installed" }, join(scratch, "ledger"), new Set(), undefined, ["cache-ttl-1h"])).rejects.toThrow(/cannot be used with --installed/);
   });

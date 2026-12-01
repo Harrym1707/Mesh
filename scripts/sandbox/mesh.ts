@@ -100,17 +100,35 @@ export function policyOf(target: MeshTarget): "default" | "installed" {
 export const VARIANT_PREFIX = "mesh+";
 export const isVariantPath = (path: string): path is `mesh+${string}` => path.startsWith(VARIANT_PREFIX) && path.length > VARIANT_PREFIX.length;
 
-/** Levers that do nothing without parameters the path name cannot carry. */
+/** Levers that do nothing without parameters. */
 const NEEDS_PARAMETERS = new Set(["output-cap", "unused-tool-removal"]);
+/** Levers whose parameter is a list, which a path name cannot carry. */
+const NEEDS_A_LIST = new Set(["unused-tool-removal"]);
 
-/** The levers a `mesh+…` path names, checked against the levers this checkout's MESH knows. */
+/** One lever as a path names it: its id, and any numeric parameters after `@` (`lever@name=24@other=3`). */
+export function leverSpec(written: string): { lever: string; params?: Record<string, number> } {
+  const [lever = "", ...settings] = written.split("@");
+  if (settings.length === 0) return { lever };
+  const params: Record<string, number> = {};
+  for (const setting of settings) {
+    const [name = "", value = ""] = setting.split("=");
+    const number = Number(value);
+    if (name === "" || value === "" || !Number.isFinite(number)) throw new Error(`${written}: a lever's parameter is written name=number, as in tool-schema-description-trim@maximumDescriptionTokens=100.`);
+    params[name] = number;
+  }
+  return { lever, params };
+}
+
+/** The levers a `mesh+…` path names, as written (parameters included), checked against the levers this checkout's MESH knows. */
 export function variantLevers(path: string): string[] {
   const levers = [...new Set(path.slice(VARIANT_PREFIX.length).split("+").map((lever) => lever.trim()).filter((lever) => lever !== ""))];
   if (levers.length === 0) throw new Error(`${path} names no lever. Levers: ${knownLeverIds().join(", ")}.`);
   const inDefault = new Set(defaultPolicy("local", "").levers.map((lever) => lever.lever));
-  for (const lever of levers) {
+  for (const written of levers) {
+    const { lever, params } = leverSpec(written);
     if (!knownLeverIds().includes(lever)) throw new Error(`MESH has no lever called ${lever}. Levers: ${knownLeverIds().join(", ")}.`);
-    if (NEEDS_PARAMETERS.has(lever)) throw new Error(`The lever ${lever} needs parameters, which a path name cannot carry yet.`);
+    if (NEEDS_A_LIST.has(lever)) throw new Error(`The lever ${lever} needs parameters a path name cannot carry (a list).`);
+    if (NEEDS_PARAMETERS.has(lever) && params === undefined) throw new Error(`The lever ${lever} needs parameters: write them after it as @name=number.`);
     if (inDefault.has(lever)) throw new Error(`The lever ${lever} is already in the default policy: the mesh path has it.`);
   }
   return levers;
@@ -119,7 +137,7 @@ export function variantLevers(path: string): string[] {
 /** The policy file a `mesh+…` path starts with: the default policy plus the named levers. */
 export function variantPolicy(levers: string[], at: string): ReturnType<typeof defaultPolicy> {
   const policy = defaultPolicy("local", at);
-  return { ...policy, levers: [...policy.levers, ...levers.map((lever) => ({ lever, class: "lossless" as const }))] };
+  return { ...policy, levers: [...policy.levers, ...levers.map((written) => ({ ...leverSpec(written), class: "lossless" as const }))] };
 }
 
 export type RunningMesh = { url: string; stop(): void; healthy(): Promise<boolean>; ledgerDir?: string };
