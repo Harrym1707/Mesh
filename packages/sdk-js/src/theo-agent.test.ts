@@ -17,6 +17,7 @@ import {
   type TheoMemory,
   type TheoObservation,
   type TheoProof,
+  type ToolUseProfile,
 } from "./theo-agent.js";
 
 const AT = "2026-11-09T00:00:00.000Z";
@@ -32,6 +33,17 @@ const PRICE: TokenPrice = {
 
 const PROFILE = WORKLOAD_ARCHETYPES.toolHeavyAgent!;
 const OBS: TheoObservation = { profile: PROFILE, price: PRICE };
+
+/** What Theo has seen of the tools: two in use, two sent in every request and never called. */
+const TOOL_USE: ToolUseProfile = {
+  requests: 40,
+  tools: [
+    { id: "id-subagent", sentRequests: 40, calledRequests: 0, tokensApprox: 2600, descriptionTokensApprox: 2000 },
+    { id: "id-shell", sentRequests: 40, calledRequests: 31, tokensApprox: 3100, descriptionTokensApprox: 2600 },
+    { id: "id-schedule", sentRequests: 40, calledRequests: 0, tokensApprox: 1200, descriptionTokensApprox: 800 },
+    { id: "id-read", sentRequests: 40, calledRequests: 12, tokensApprox: 700, descriptionTokensApprox: 400 },
+  ],
+};
 
 /** A proof the caller obtained from the replay gate for an enforceable lossy lever. */
 function proof(overrides: Partial<TheoProof> = {}): TheoProof {
@@ -120,10 +132,64 @@ describe("Theo agent — memory and observe", () => {
   });
 });
 
+describe("Theo agent — the tool-description trim follows what the workload uses", () => {
+  const trim = (memory: TheoMemory) => memory.hypotheses.find((h) => h.lever === "tool-schema-description-trim");
+
+  it("proposes trimming only the tools seen unused, by keyed hash, and says so", () => {
+    const { memory, report } = runTheoCycle(createTheoMemory("acme", "test", AT), { observation: { ...OBS, toolUse: TOOL_USE } }, LATER);
+    expect(trim(memory)?.params).toEqual({ toolIds: ["id-schedule", "id-subagent"] });
+    expect(trim(memory)?.rationale).toContain("2 of 4 tools were sent in 40 requests and never called");
+    expect(report).toContain("TOOLS: 4 sent, 2 called over 40 requests; 2 never called, about 3800 tokens of every request.");
+  });
+
+  it("proposes nothing while too few requests have been seen, or when every tool is in use", () => {
+    const few: ToolUseProfile = { requests: 5, tools: TOOL_USE.tools.map((tool) => ({ ...tool, sentRequests: 5, calledRequests: Math.min(tool.calledRequests, 5) })) };
+    const early = runTheoCycle(createTheoMemory("acme", "test", AT), { observation: { ...OBS, toolUse: few } }, LATER);
+    expect(trim(early.memory)).toBeUndefined();
+    expect(early.report).toContain("too few requests yet to say which go unused");
+    const allUsed: ToolUseProfile = { requests: 40, tools: TOOL_USE.tools.map((tool) => ({ ...tool, calledRequests: Math.max(tool.calledRequests, 1) })) };
+    const busy = runTheoCycle(createTheoMemory("acme", "test", AT), { observation: { ...OBS, toolUse: allUsed } }, LATER);
+    expect(trim(busy.memory)).toBeUndefined();
+    expect(busy.report).toContain("none goes unused");
+  });
+
+  it("publishes a proven trim with exactly the tools the proof covered", () => {
+    const params = { toolIds: ["id-schedule", "id-subagent"] };
+    const applied = runTheoCycle(createTheoMemory("acme", "optimise", AT), { observation: { ...OBS, toolUse: TOOL_USE }, proofs: [proof({ params })] }, LATER);
+    expect(applied.memory.policy.levers.find((lever) => lever.lever === "tool-schema-description-trim")?.params).toEqual(params);
+    expect(policyToReductionConfig(applied.memory.policy).toolSchemas).toEqual({ descriptions: "truncate", onlyToolIds: params.toolIds });
+
+    // Under `recommend` the proposal carries the list, and accepting it publishes the same list.
+    const proposed = runTheoCycle(createTheoMemory("acme", "recommend", AT), { observation: { ...OBS, toolUse: TOOL_USE }, proofs: [proof({ params })] }, LATER);
+    expect(proposed.memory.proposals[0]?.params).toEqual(params);
+    const accepted = acceptProposal(proposed.memory, "tool-schema-description-trim", {}, LATER);
+    expect(accepted.ok && accepted.memory.policy.levers.find((lever) => lever.lever === "tool-schema-description-trim")?.params).toEqual(params);
+  });
+
+  it("gives a tool its description back as soon as the workload calls it", () => {
+    const params = { toolIds: ["id-schedule", "id-subagent"] };
+    const applied = runTheoCycle(createTheoMemory("acme", "optimise", AT), { observation: { ...OBS, toolUse: TOOL_USE }, proofs: [proof({ params })] }, LATER).memory;
+    // Later traffic calls the subagent tool once.
+    const nowUsed: ToolUseProfile = { requests: 60, tools: TOOL_USE.tools.map((tool) => (tool.id === "id-subagent" ? { ...tool, sentRequests: 60, calledRequests: 1 } : { ...tool, sentRequests: 60 })) };
+    const next = runTheoCycle(applied, { observation: { ...OBS, toolUse: nowUsed } }, "2026-11-09T02:00:00.000Z");
+    const lever = next.memory.policy.levers.find((entry) => entry.lever === "tool-schema-description-trim")!;
+    expect(lever.params).toEqual({ toolIds: ["id-schedule"] });
+    expect(lever.gate).toBeDefined(); // still the proven lever, covering less
+    expect(next.memory.policy.version).toBe(applied.policy.version + 1);
+    expect(next.actions).toContainEqual({ kind: "tools-restored", lever: "tool-schema-description-trim", restored: 1, remaining: 1 });
+    expect(next.report).toContain("RESTORED: 1 tool description(s) put back");
+    // Nothing changes while the listed tools stay unused.
+    const quiet = runTheoCycle(next.memory, { observation: { ...OBS, toolUse: nowUsed } }, "2026-11-09T03:00:00.000Z");
+    expect(quiet.memory.policy.version).toBe(next.memory.policy.version);
+  });
+});
+
 describe("Theo agent — hypothesise and the frontier", () => {
   it("ranks enforceable lossy candidates and reports non-enforceable opportunities as frontier", () => {
     const m = createTheoMemory("acme", "recommend", AT);
-    const { memory } = runTheoCycle(m, { observation: OBS }, LATER);
+    // The trim is proposed only with tool-use observations behind it (see the tool-use tests below).
+    expect(runTheoCycle(m, { observation: OBS }, LATER).memory.hypotheses.map((h) => h.lever)).not.toContain("tool-schema-description-trim");
+    const { memory } = runTheoCycle(m, { observation: { ...OBS, toolUse: TOOL_USE } }, LATER);
     const candidateIds = memory.hypotheses.map((h) => h.lever);
     expect(candidateIds).toContain("tool-schema-description-trim");
     expect(memory.hypotheses.every((h) => h.class === "lossy")).toBe(true);

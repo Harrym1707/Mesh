@@ -32,10 +32,11 @@ import {
   type LedgerRecord,
   type TokenPrice,
 } from "../../core/src/index.js";
-import type { BlindFeatures } from "../../sdk-js/src/blind-features.js";
+import { blindToolId, type BlindFeatures } from "../../sdk-js/src/blind-features.js";
 import {
   acceptProposal,
   createTheoMemory,
+  observeToolUse,
   observeWorkload,
   recentDriftRates,
   reconsiderLever,
@@ -278,6 +279,20 @@ export function resolveQualityCeiling(
   return { ceilingPercent: requested, note: `Quality ceiling RAISED from ${current}% to ${requested}%${clamped}.` };
 }
 
+/**
+ * The deployment's key for blind features, when this machine has one: beside
+ * the ledger folder (`~/.mesh/blind.key`), where `mesh start` keeps it.
+ */
+export function readBlindKey(ledgerDir: string): string | undefined {
+  for (const path of [join(dirname(ledgerDir), "blind.key"), join(homedir(), ".mesh", "blind.key")]) {
+    try {
+      const key = readFileSync(path, "utf8").trim();
+      if (key !== "") return key;
+    } catch { /* not there: try the next place */ }
+  }
+  return undefined;
+}
+
 /** Read the blind-feature spools into the features Theo observes. */
 function readFeatures(ledgerDir: string): BlindFeatures[] {
   const files = readdirSync(ledgerDir).filter((file) => file.endsWith(".features.jsonl"));
@@ -492,6 +507,8 @@ export async function runTheoOnce(args: TheoRunOptions): Promise<TheoCycleResult
     price,
     retryRate,
     failureRate,
+    // Which tools the workload sends and which it calls, by keyed hash.
+    toolUse: observeToolUse(features),
     ...(invoice ? { realisedSavingsUsd: invoice.netVerifiedSavingsUsd } : {}),
   };
 
@@ -522,12 +539,18 @@ export async function runTheoOnce(args: TheoRunOptions): Promise<TheoCycleResult
         ? `${gateKeyNote}. Fix it, or set ANTHROPIC_API_KEY / OPENAI_API_KEY, or pass --provider-url.`
         : "Set ANTHROPIC_API_KEY / OPENAI_API_KEY, pass --gate-key-file <path>, or --provider-url, to run the gate.";
     } else {
-      const queued = runTheoCycle(memory, { observation }, now).memory.hypotheses.map((h) => h.lever);
+      const queuedHypotheses = runTheoCycle(memory, { observation }, now).memory.hypotheses;
+      const queued = queuedHypotheses.map((h) => h.lever);
+      const queuedParams = Object.fromEntries(queuedHypotheses.flatMap((h) => (h.params !== undefined ? [[h.lever, h.params]] : [])));
+      // A lever that names tools by keyed hash is replayed with the same key the proxy observes under.
+      const blindKey = readBlindKey(args.ledgerDir);
       if (queued.length === 0) {
         gateSummary = "No queued lossy levers to prove.";
       } else {
         const proven = await proveCandidates({
           levers: queued,
+          params: queuedParams,
+          ...(blindKey !== undefined ? { toolIdOf: (name: string) => blindToolId(name, blindKey) } : {}),
           requests,
           call: makeProviderCall(provider, args.providerUrl, gateKey),
           price,
