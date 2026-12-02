@@ -12,6 +12,7 @@ import { batchClassify } from "./batch-classify.js";
 import { codingFix } from "./coding-fix.js";
 import { docQa, docQaSmall } from "./doc-qa.js";
 import { leanControl } from "./lean-control.js";
+import { RULE_TASKS } from "./rules.js";
 import { supportChat } from "./support-chat.js";
 import { toolHeavy } from "./tool-heavy.js";
 
@@ -26,14 +27,20 @@ export const TASKS: readonly Task[] = [
   entry(leanControl, 6),
   // Weight zero: never drawn and not part of --all. Run it by name (--tasks doc-qa-small).
   entry(docQaSmall, 0),
+  // Weight zero: these stand for no share of spend. They ask whether the agent still keeps its
+  // working rules, which is what a lossy lever puts at risk. Run them by name, or all with --tasks rules.
+  ...RULE_TASKS.map((task) => entry(task, 0)),
 ];
+
+/** `rules` in a --tasks list stands for every rule-keeping task. */
+export const TASK_GROUPS: Record<string, readonly string[]> = { rules: RULE_TASKS.map((task) => task.id) };
 
 /** Every task that stands for a share of spend: what --all runs. */
 export const weightedTasks = (all: readonly Task[] = TASKS): Task[] => all.filter((task) => task.weight > 0);
 
 export function selectTasks(ids: readonly string[] | undefined, all: readonly Task[] = TASKS): Task[] {
   if (ids === undefined) return [...all];
-  return ids.map((id) => {
+  return ids.flatMap((id) => TASK_GROUPS[id] ?? [id]).map((id) => {
     const task = all.find((candidate) => candidate.id === id);
     if (task === undefined) throw new Error(`No task is called ${id}. Tasks: ${all.map((candidate) => candidate.id).join(", ")}.`);
     return task;
