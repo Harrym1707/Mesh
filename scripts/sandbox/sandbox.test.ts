@@ -1522,6 +1522,51 @@ describe("MESH with a lever switched on (mesh+<lever>)", () => {
   }, 60_000);
 });
 
+describe("the pass-through when the provider's connection fails", () => {
+  it("cuts the client off instead of throwing when the failure comes after the reply has started", async () => {
+    // A provider that starts a streamed reply and then drops the connection.
+    const upstream = http.createServer((_request, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write("event: message_start\n\n");
+      setTimeout(() => response.socket?.destroy(), 30);
+    });
+    const upstreamPort = await freePort();
+    await new Promise<void>((done) => upstream.listen(upstreamPort, "127.0.0.1", () => done()));
+    const port = await freePort();
+    const pass = await startPassThrough(port, { upstream: { protocol: "http:", host: "127.0.0.1", port: upstreamPort } });
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown): void => { uncaught.push(error); };
+    process.on("uncaughtException", onUncaught);
+    try {
+      const outcome = await new Promise<string>((done) => {
+        const request = http.request({ host: "127.0.0.1", port, method: "POST", path: "/v1/messages" }, (reply) => {
+          reply.on("data", () => {});
+          reply.on("end", () => done("ended"));
+          reply.on("error", () => done("cut off"));
+          reply.on("aborted", () => done("cut off"));
+        });
+        request.on("error", () => done("cut off"));
+        request.end("{}");
+      });
+      await new Promise((done) => setTimeout(done, 50));
+      expect(outcome).toBe("cut off");
+      expect(uncaught).toEqual([]);
+      // And it still answers the next request: a dead provider before any reply is a plain 502.
+      upstream.close();
+      upstream.closeAllConnections();
+      const status = await new Promise<number>((done) => {
+        http.get({ host: "127.0.0.1", port, path: "/v1/models" }, (reply) => { reply.resume(); done(reply.statusCode ?? 0); }).on("error", () => done(-1));
+      });
+      expect(status).toBe(502);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      pass.close();
+      pass.closeAllConnections();
+      upstream.close();
+    }
+  });
+});
+
 describe("MESH with what Theo chooses (mesh+theo)", () => {
   it("lets him watch one unrecorded pass of each task, then applies what he chose to his own MESH", async () => {
     const { claude, calls } = stub({ replies: [{ match: "capital city of Australia", reply: "Canberra" }] });
