@@ -73,6 +73,67 @@ times a read, so cache luck swamps any lever. Three things keep it out:
 
 Rows from before these (schema 1) are not read by the report.
 
+## Rival paths
+
+Other people's token-reduction tools can run as extra paths, `rival:<name>`,
+on the same tasks under the same rules (own cache tag, settling call, pairs set
+aside, quality flag), shown beside direct, pass-through and mesh:
+
+```sh
+corepack pnpm sandbox --tasks lean-control --paths passthrough,rival:standin-transform,rival:standin-proxy
+```
+
+The two stand-ins are ours and change nothing; they check each guarded route
+costs what the pass-through costs. No third-party tool is registered yet.
+
+A rival is third-party code and the model calls carry the owner's Claude login,
+so a rival never holds it (`rivals/`):
+
+- **Body transformer**: a child process handed only the JSON body over a pipe.
+  Our proxy keeps the headers and makes the upstream call.
+- **Proxy**: sandwiched. Our front proxy swaps the login for a one-request
+  ticket, the rival forwards to our back proxy, which swaps it back and refuses
+  anything the ticket was not issued for.
+- **Hook**: it has to start inside Claude Code, which needs the real home to be
+  logged in, so the hook's command and every program it makes Claude Code run
+  are wrapped: scrubbed environment, throwaway home.
+- **Prompt**: text added to the system prompt. No code of theirs runs.
+
+On macOS every rival process also runs under `sandbox-exec`: no network (a
+proxy rival may reach our back proxy only), and no read of `~/.claude`, the
+keychain or other credential stores. It may write only in its throwaway home
+(a hook also in the task's own folder), so it cannot leave anything behind
+that runs later, and it cannot start anything outside the sandbox (`open`,
+`osascript`, `launchctl` and Apple events are refused). A body transformer's
+answer is taken for `messages`, `system` and `tools` only: it cannot change
+the model or the output cap. Without `sandbox-exec` a third-party rival is not
+started. A rival that will not start is recorded as an error on its runs; the
+other paths carry on. Installs go under `~/.mesh-sandbox/rivals/<name>/` only;
+nothing here installs anything.
+
+## A lever that is off by default
+
+`--paths passthrough,mesh,mesh+cache-ttl-1h` adds a second MESH with that
+lever switched on: its own empty home, the default policy plus the named
+levers (`mesh+a+b` for two). The report compares it with the pass-through and
+with default MESH, and says from its ledger which levers acted. The levers
+are written into its policy as "lossless" so MESH's own gate does not
+withhold them; the sandbox's graders decide whether the answers held. It
+cannot be combined with `--installed`. A lever's numeric parameters go after
+it: `mesh+tool-schema-description-trim@maximumDescriptionTokens=100` (the
+lever's own default is 24 tokens a description). `output-cap` needs its
+parameter written this way; `unused-tool-removal` needs a list and is not
+supported.
+
+## An agent that does not cache
+
+Claude Code marks its own requests for caching, so a cache lever has nothing
+to add on this traffic. `--naive-agent` puts a proxy of ours in front of
+every path that takes the client's `cache_control` marks out of each model
+call, to stand in for an agent built on the API without prompt caching. Its
+runs are reported apart from the others. It cannot be used with the direct
+path; compare against `passthrough`.
+
 ## Add a task
 
 Write `tasks/<name>.ts` exporting a `TaskDefinition` (`id`, `workload`,

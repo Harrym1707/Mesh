@@ -16,7 +16,12 @@ import { basename, join, resolve } from "node:path";
 import { freePort, settingsHash, startPassThrough } from "../lib/claude-harness.js";
 import { SETTLE_STEP, claudeVersion, killGroup, runStep, type StepOutcome } from "./claude.js";
 import { captureTo } from "./capture.js";
-import { identifyMesh, readLedger, startMesh, type MeshTarget, type RunningMesh } from "./mesh.js";
+import {
+  DEFAULT_RIVALS_DIR, RIVALS, findRival, isRivalPath, rivalNameOf, startRival,
+  type RivalDefinition, type RivalIdentity, type RunningRival,
+} from "./rivals/index.js";
+import { startNaiveFront, type NaiveFront } from "./naive.js";
+import { identifyMesh, isVariantPath, readLedger, startMesh, variantLevers, type MeshTarget, type RunningMesh } from "./mesh.js";
 import { rng } from "./fixtures.js";
 import { TASKS, drawTasks, selectTasks, weightedTasks } from "./tasks/index.js";
 import {
@@ -65,13 +70,15 @@ export type RunnerOptions = {
   tokenReminder: "natural" | "off";
   /** Do not tag each path's content, so paths share the provider's cache as they did before. For diagnosis. */
   sharedCache: boolean;
+  /** Take the client's own cache marks out before every path: an agent built without prompt caching. */
+  naiveAgent: boolean;
 };
 
 export function defaultOptions(): RunnerOptions {
   return {
     all: false, perRound: DEFAULT_PER_ROUND, paths: [...ALL_PATHS], rounds: 1, loop: false, maxRunsPerHour: DEFAULT_MAX_RUNS_PER_HOUR,
     claude: "claude", model: DEFAULT_MODEL, out: DEFAULT_OUT, mesh: { kind: "checkout" },
-    toolSearch: true, json: false, dryRun: false, tokenReminder: "natural", sharedCache: false,
+    toolSearch: true, json: false, dryRun: false, tokenReminder: "natural", sharedCache: false, naiveAgent: false,
   };
 }
 
@@ -82,7 +89,8 @@ export const RUN_USAGE = `Usage: corepack pnpm sandbox [options]
                             (default: each round draws tasks in proportion to their weights)
   --per-round N             how many tasks a weighted round draws (default ${DEFAULT_PER_ROUND})
   --seed N                  seed the weighted draw, to repeat a run's choice of tasks
-  --paths direct,mesh       only these paths (default: direct,passthrough,mesh)
+  --paths direct,mesh       only these paths (default: direct,passthrough,mesh). A rival tool
+                            is a path too: rival:<name> (${RIVALS.map((rival) => rival.name).join(", ")})
   --rounds N                how many rounds (default 1)
   --loop                    rounds for ever, until stopped
   --max-runs-per-hour N     default ${DEFAULT_MAX_RUNS_PER_HOUR}; a run is one task on one path in one phase
@@ -98,6 +106,8 @@ export const RUN_USAGE = `Usage: corepack pnpm sandbox [options]
                             with hashes for comparing sessions: see sandbox:capture-diff
   --no-token-reminder       pin Claude Code's <total_tokens> reminder off on every path, instead
                             of settling each path with a throwaway call before measuring on it
+  --naive-agent             take Claude Code's own cache marks out before every path, to stand in
+                            for an agent built without prompt caching (not with the direct path)
   --shared-cache            diagnosis: do not tag each path's content (paths then share a cache)
   --json                    print the final report as JSON only
 `;
@@ -122,7 +132,11 @@ export function parseRunnerArgs(argv: string[]): RunnerOptions {
     else if (key === "--paths") {
       const paths = value().split(",").map((path) => path.trim()).filter((path) => path !== "");
       for (const path of paths) {
-        if (!(ALL_PATHS as readonly string[]).includes(path)) throw new Error(`No path is called ${path}. Paths: ${ALL_PATHS.join(", ")}.`);
+        if (isRivalPath(path)) { findRival(rivalNameOf(path)); continue; } // fail now on a rival that does not exist
+        if (isVariantPath(path)) { variantLevers(path); continue; } // and on a lever that does not exist
+        if (!(ALL_PATHS as readonly string[]).includes(path)) {
+          throw new Error(`No path is called ${path}. Paths: ${ALL_PATHS.join(", ")}, and rival:<name> for ${RIVALS.map((rival) => rival.name).join(", ")}, and mesh+<lever> for MESH with a lever switched on.`);
+        }
       }
       if (paths.length === 0) throw new Error("--paths needs at least one path.");
       options.paths = [...new Set(paths)] as PathName[];
@@ -147,6 +161,7 @@ export function parseRunnerArgs(argv: string[]): RunnerOptions {
     else if (key === "--capture") options.capture = resolve(value());
     else if (key === "--no-token-reminder") options.tokenReminder = "off";
     else if (key === "--shared-cache") options.sharedCache = true;
+    else if (key === "--naive-agent") options.naiveAgent = true;
     else if (key === "--json") options.json = true;
     else throw new Error(`Unknown option ${key}.\n\n${RUN_USAGE}`);
   }
@@ -191,8 +206,12 @@ export type RunnerDeps = {
   random?: () => number;
   price?: Pricer;
   /** Replaced in tests, where no MESH is started. */
-  startMesh: (target: MeshTarget, ledgerDir: string, live: Set<ChildProcess>, upstream?: string) => Promise<RunningMesh>;
+  startMesh: (target: MeshTarget, ledgerDir: string, live: Set<ChildProcess>, upstream?: string, levers?: string[]) => Promise<RunningMesh>;
   identifyMesh: (target: MeshTarget) => MeshIdentity;
+  /** The rivals a `rival:<name>` path may name, where their installs live, and how one is started. */
+  rivals: readonly RivalDefinition[];
+  rivalsDir: string;
+  startRival: typeof startRival;
   /** Asked before every run; true stops the loop after the current run. */
   stopRequested: () => boolean;
   onRow?: (row: Row) => void;
@@ -206,6 +225,9 @@ export function defaultDeps(): RunnerDeps {
     log: (line) => console.error(line),
     startMesh,
     identifyMesh,
+    rivals: RIVALS,
+    rivalsDir: DEFAULT_RIVALS_DIR,
+    startRival,
     stopRequested: () => false,
   };
 }
@@ -227,6 +249,7 @@ export class Cleanup {
   passThrough: http.Server | null = null;
   /** Only with --capture: the recording hop between MESH and the provider. */
   behindMesh: http.Server | null = null;
+  readonly rivals: Array<{ stop(): void }> = [];
   mesh: { stop(): void } | null = null;
   root: string | null = null;
   private done = false;
@@ -236,6 +259,7 @@ export class Cleanup {
     if (this.done) return;
     this.done = true;
     this.mesh?.stop();
+    for (const rival of this.rivals) { try { rival.stop(); } catch { /* already down */ } }
     for (const child of this.live) killGroup(child);
     this.live.clear();
     for (const server of [this.passThrough, this.behindMesh]) {
@@ -245,7 +269,8 @@ export class Cleanup {
     }
     if (this.root !== null) {
       removeSessionFolders(this.root);
-      rmSync(this.root, { recursive: true, force: true });
+      // A MESH that was just told to stop may still be writing its ledger: try again rather than fail the run.
+      rmSync(this.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   }
 }
@@ -290,6 +315,7 @@ type Attempt =
 /** One task, start to finish, on one path: every step, then the grade. */
 async function attempt(
   task: Task, workdir: string, options: RunnerOptions, pathEnv: Record<string, string>, cleanup: Cleanup, price: Pricer | undefined, tag: string | undefined,
+  rival?: { prompt?: string; settingsFile?: string },
 ): Promise<Attempt> {
   const usage: Record<string, ModelUsage> = {};
   const replies: string[] = [];
@@ -305,7 +331,7 @@ async function attempt(
     }
     const outcome: StepOutcome = await runStep(
       options.claude,
-      { model: options.model, workdir, step, resume, persistSession: task.steps[index + 1]?.session === "resume" || step.session === "resume", ...(tag !== undefined ? { tag } : {}) },
+      { model: options.model, workdir, step, resume, persistSession: task.steps[index + 1]?.session === "resume" || step.session === "resume", ...(tag !== undefined ? { tag } : {}), ...(rival !== undefined ? { rival } : {}) },
       pathEnv, cleanup.live, options.tokenReminder === "off",
     );
     if (outcome.kind === "limit") return outcome;
@@ -386,7 +412,9 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
   // tool definition in full unless this is set, so it is set on both proxied
   // paths and left alone on the direct one.
   const proxyEnv: Record<string, string> = options.toolSearch ? { ENABLE_TOOL_SEARCH: "true" } : {};
-  const pathEnv: Record<PathName, Record<string, string>> = { direct: {}, passthrough: {}, mesh: {} };
+  const pathEnv: Record<string, Record<string, string>> = { direct: {}, passthrough: {}, mesh: {} };
+  // With --naive-agent, the address of the cache-mark-removing proxy in front of a path; otherwise nothing.
+  let naive: (path: PathName) => Record<string, string> = () => ({});
   const proxy: { mesh: RunningMesh | null } = { mesh: null };
   // The proxy address goes into the child's environment only. Nothing here
   // writes ~/.claude/settings.json; the hash check below proves it.
@@ -410,6 +438,56 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
   };
   if (options.paths.includes("mesh")) await bringUpMesh();
 
+  // MESH with extra levers switched on: one more MESH per `mesh+…` path, each in an empty home of its own.
+  const variants = new Map<string, RunningMesh>();
+  for (const [index, path] of options.paths.entries()) {
+    if (!isVariantPath(path)) continue;
+    const running = await deps.startMesh(options.mesh, join(root, "variants", String(index), "ledger"), cleanup.live, undefined, variantLevers(path));
+    cleanup.rivals.push(running);
+    variants.set(path, running);
+    pathEnv[path] = { ANTHROPIC_BASE_URL: running.url, ...proxyEnv };
+  }
+
+  // Rivals: other tools as extra paths. One that cannot be started is not a
+  // reason to stop; its runs are recorded as errors and the other paths go on.
+  const rivals = new Map<string, { running: RunningRival } | { failed: string; identity: RivalIdentity }>();
+  for (const path of options.paths) {
+    if (!isRivalPath(path)) continue;
+    const rival = findRival(rivalNameOf(path), deps.rivals);
+    try {
+      const running = await deps.startRival(rival, {
+        runtimeDir: join(root, "rivals", rival.name), installDir: join(deps.rivalsDir, rival.name), live: cleanup.live,
+      });
+      cleanup.rivals.push(running);
+      rivals.set(path, { running });
+      // A rival is behind a proxy of ours like the other proxied paths, so it gets the same tool-search setting.
+      pathEnv[path] = { ...proxyEnv, ...running.env };
+    } catch (error) {
+      const failed = `${path} did not start: ${error instanceof Error ? error.message : String(error)}`;
+      deps.log(`  ${failed}`);
+      rivals.set(path, { failed, identity: { name: rival.name, version: "unknown", kind: rival.kind, isolation: "none" } });
+    }
+  }
+
+  // --naive-agent: a proxy of ours in front of every path takes the client's cache marks out.
+  const naiveFronts: NaiveFront[] = [];
+  if (options.naiveAgent) {
+    if (options.paths.includes("direct")) throw new Error("--naive-agent cannot be used with the direct path: every path goes through a proxy of ours that removes the cache marks. Compare against passthrough.");
+    const behind: Record<string, string> = {};
+    const frontOf: Record<string, string> = {};
+    for (const path of options.paths) {
+      const address = pathEnv[path]?.ANTHROPIC_BASE_URL;
+      if (address === undefined) continue; // a rival that did not start
+      behind[path] = address;
+      // Asked on every request: MESH may be restarted on another port.
+      const front = await startNaiveFront(await freePort(), () => (path === "mesh" && proxy.mesh !== null ? proxy.mesh.url : behind[path]!));
+      frontOf[path] = front.url;
+      naiveFronts.push(front);
+      cleanup.rivals.push(front);
+    }
+    naive = (path): Record<string, string> => (frontOf[path] !== undefined ? { ANTHROPIC_BASE_URL: frontOf[path]! } : {});
+  }
+
   const budget = new HourlyBudget(options.maxRunsPerHour, () => deps.now().getTime(), deps.sleep);
   const invocation = `${deps.now().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}-${randomBytes(2).toString("hex")}`;
   const write = (row: Row): void => {
@@ -417,7 +495,7 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
     deps.onRow?.(row);
   };
 
-  const conditions = { tokenReminder: options.tokenReminder, cacheTag: !options.sharedCache };
+  const conditions = { tokenReminder: options.tokenReminder, cacheTag: !options.sharedCache, ...(options.naiveAgent ? { naive: true } : {}) };
   // The path the last claude session of ours ran on: Claude Code's next
   // session still behaves as on that one (see SETTLE_STEP).
   let settledOn: PathName | null = null;
@@ -458,19 +536,38 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
             schema: 2 as const, at: started.toISOString(), round: roundId, draw: slot + 1, task: task.id, workload: task.workload,
             path, phase: phase as Phase, model: options.model, claudeVersion: version, mesh, conditions,
           };
+          const rival = rivals.get(path);
+          if (rival !== undefined && "failed" in rival) {
+            // Recorded, not run: no call is made on a path whose tool is not there.
+            const row: RunRow = {
+              ...base, kind: "run", usage: {}, costUsd: null, turns: 0, durationMs: 0, pass: false,
+              detail: "the rival did not start", error: rival.failed, rival: { ...rival.identity, refused: 0 },
+            };
+            write(row);
+            runs += 1;
+            deps.log(`  ${roundId.split("-").pop()} ${task.id.padEnd(15)} ${path.padEnd(11)} ${phase.padEnd(6)} ERROR ${rival.failed}`);
+            continue;
+          }
+          const refusedBefore = rival?.running.refused() ?? 0;
           let settleLimit: string | null = null;
           if (options.tokenReminder === "natural" && settledOn !== path) {
             const settled = await runStep(
-              options.claude, { model: options.model, workdir, step: SETTLE_STEP, resume: null, persistSession: false }, pathEnv[path], cleanup.live,
+              options.claude, { model: options.model, workdir, step: SETTLE_STEP, resume: null, persistSession: false }, { ...(pathEnv[path] ?? {}), ...naive(path) }, cleanup.live,
             );
             if (settled.kind === "limit") settleLimit = settled.message;
           }
           settledOn = path;
-          const ledgerDir = path === "mesh" ? proxy.mesh?.ledgerDir : undefined;
+          const ledgerDir = path === "mesh" ? proxy.mesh?.ledgerDir : variants.get(path)?.ledgerDir;
           const ledgerFrom = ledgerDir !== undefined ? readLedger(ledgerDir).lines : 0;
           const result = settleLimit !== null
             ? { kind: "limit" as const, message: settleLimit }
-            : await attempt(task, workdir, options, pathEnv[path], cleanup, deps.price, tag);
+            : await attempt(
+              task, workdir, options, { ...(pathEnv[path] ?? {}), ...naive(path) }, cleanup, deps.price, tag,
+              rival === undefined ? undefined : {
+                ...(rival.running.prompt !== undefined ? { prompt: rival.running.prompt } : {}),
+                ...(rival.running.settingsFile !== undefined ? { settingsFile: rival.running.settingsFile } : {}),
+              },
+            );
 
           if (result.kind === "limit") {
             // The login's usage limit is not the task failing: record it as what it is.
@@ -495,6 +592,7 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
             ...base, kind: "run", usage: result.usage, costUsd: totalCost(result.usage), turns: result.turns,
             durationMs: deps.now().getTime() - started.getTime(), pass: result.pass, detail: result.detail, error: result.error,
           };
+          if (rival !== undefined) row.rival = { ...rival.running.identity, refused: rival.running.refused() - refusedBefore };
           if (ledgerDir !== undefined) {
             // MESH writes a request's ledger line as its answer finishes: read until the count stops moving.
             let seen = readLedger(ledgerDir, ledgerFrom);
@@ -537,6 +635,11 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
   if (!settingsUntouched && stopped !== "settings-changed") {
     stopped = "settings-changed";
     message = "~/.claude/settings.json changed while the sandbox was running. The sandbox does not write it; investigate.";
+  }
+  if (options.naiveAgent) {
+    const requests = naiveFronts.reduce((sum, front) => sum + front.stats.requests, 0);
+    const marks = naiveFronts.reduce((sum, front) => sum + front.stats.marksRemoved, 0);
+    deps.log(`  naive agent: ${marks} cache mark${marks === 1 ? "" : "s"} taken out of ${requests} model call${requests === 1 ? "" : "s"}`);
   }
   return { runs, limits, stopped, message, mesh, settingsUntouched, out: options.out };
 }

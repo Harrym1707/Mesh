@@ -3,8 +3,13 @@
  */
 
 /** How a request reaches the provider. */
-export type PathName = "direct" | "passthrough" | "mesh";
-export const ALL_PATHS: readonly PathName[] = ["direct", "passthrough", "mesh"];
+export type BuiltInPath = "direct" | "passthrough" | "mesh";
+/**
+ * A built-in path; a rival, another tool on the same tasks, named `rival:<name>` (see rivals/); or
+ * MESH with extra levers switched on, named `mesh+<lever>[+<lever>]` (see mesh.ts).
+ */
+export type PathName = BuiltInPath | `rival:${string}` | `mesh+${string}`;
+export const ALL_PATHS: readonly BuiltInPath[] = ["direct", "passthrough", "mesh"];
 
 /** `first` is the run on a fresh working directory; `repeat` follows it at once, so the prompt cache is warm. */
 export type Phase = "first" | "repeat";
@@ -116,6 +121,8 @@ export type Conditions = {
   tokenReminder: "natural" | "off";
   /** Each path's content carried its own tag, so paths did not share the provider's cache. */
   cacheTag: boolean;
+  /** The client's own cache marks were taken out before every path (`--naive-agent`, see naive.ts). Absent: left in. */
+  naive?: boolean;
 };
 
 /**
@@ -156,6 +163,18 @@ export type RunRow = RowBase & {
   detail: string;
   /** Why the run did not complete, or null. */
   error: string | null;
+  /**
+   * On a rival's path: which tool and version, how it attaches, how its
+   * processes were confined, and how many requests of its own making our back
+   * proxy refused during the run (a sandwiched proxy only).
+   */
+  rival?: {
+    name: string;
+    version: string;
+    kind: "transformer" | "proxy" | "hook" | "prompt";
+    isolation: "sandbox-exec" | "none" | "not-needed";
+    refused: number;
+  };
   /**
    * On the mesh path: what MESH's own ledger recorded for this run. How many
    * requests it saw, and how many times each lever acted on one.

@@ -16,8 +16,9 @@ import { REPO, freePort, startPassThrough, type Exchange } from "../lib/claude-h
 import { captureTo, digestRequest, redactBody, redactHeaders, redactText, responseText, usageFromResponse } from "./capture.js";
 import { captureDiff, firstDifference, readSessions } from "./capture-diff.js";
 import { SETTLE_STEP, claudeArgs, claudeEnv, readOutcome, tagLine } from "./claude.js";
-import { readLedger } from "./mesh.js";
+import { isVariantPath, readLedger, startMesh, variantLevers, variantPolicy } from "./mesh.js";
 import { random, rng } from "./fixtures.js";
+import { startNaiveFront, stripCacheMarks } from "./naive.js";
 import { buildReports, cacheStateDiffers, compare, filterRows, median, quantile, readRows, readRunsFile, renderReport, reportText } from "./report.js";
 import {
   Cleanup, HourlyBudget, defaultOptions, newTag, parseRunnerArgs, removeSessionFolders, rotate, runSandbox,
@@ -1442,6 +1443,127 @@ describe("MESH's ledger", () => {
     expect(rows.filter((written) => written.path === "direct").every((written) => written.meshLedger === undefined)).toBe(true);
     // Nothing was added to the ledger during these runs, and what was there before is not counted.
     expect(rows.filter((written) => written.path === "mesh").map((written) => written.meshLedger)).toEqual([{ requests: 0, levers: {} }, { requests: 0, levers: {} }]);
+  }, 60_000);
+});
+
+describe("MESH with a lever switched on (mesh+<lever>)", () => {
+  it("names real levers only, and writes the default policy plus those levers", () => {
+    expect(isVariantPath("mesh+cache-ttl-1h")).toBe(true);
+    expect(isVariantPath("mesh")).toBe(false);
+    expect(isVariantPath("mesh+")).toBe(false);
+    expect(variantLevers("mesh+cache-ttl-1h+tool-result-json-compaction")).toEqual(["cache-ttl-1h", "tool-result-json-compaction"]);
+    expect(() => variantLevers("mesh+make-it-cheaper")).toThrow(/no lever called make-it-cheaper/);
+    expect(() => variantLevers("mesh+output-cap")).toThrow(/needs parameters/);
+    expect(() => variantLevers("mesh+cache-prefix-repair")).toThrow(/already in the default policy/);
+    expect(() => parseRunnerArgs(["--paths", "mesh+nope"])).toThrow(/no lever called nope/);
+    expect(parseRunnerArgs(["--paths", "passthrough,mesh,mesh+cache-ttl-1h"]).paths).toEqual(["passthrough", "mesh", "mesh+cache-ttl-1h"]);
+
+    const policy = variantPolicy(["cache-ttl-1h"], "2026-11-30T00:00:00.000Z");
+    expect(policy.levers.map((lever) => lever.lever)).toEqual(["tool-schema-compaction", "duplicate-context-removal", "cache-prefix-repair", "cache-ttl-1h"]);
+    // Written as lossless so MESH's gate does not withhold it: the sandbox's graders are the judge here.
+    expect(policy.levers.at(-1)).toEqual({ lever: "cache-ttl-1h", class: "lossless" });
+  });
+
+  it("carries a lever's numeric parameters after @", () => {
+    const path = "mesh+tool-schema-description-trim@maximumDescriptionTokens=100";
+    expect(variantLevers(path)).toEqual(["tool-schema-description-trim@maximumDescriptionTokens=100"]);
+    expect(variantPolicy(variantLevers(path), "2026-12-01T00:00:00.000Z").levers.at(-1))
+      .toEqual({ lever: "tool-schema-description-trim", class: "lossless", params: { maximumDescriptionTokens: 100 } });
+    expect(parseRunnerArgs(["--paths", `passthrough,${path}`]).paths).toEqual(["passthrough", path]);
+    expect(() => variantLevers("mesh+tool-schema-description-trim@maximumDescriptionTokens")).toThrow(/name=number/);
+    expect(() => variantLevers("mesh+tool-schema-description-trim@maximumDescriptionTokens=lots")).toThrow(/name=number/);
+    expect(() => variantLevers("mesh+nope@x=1")).toThrow(/no lever called nope/);
+  });
+
+  it("is never started against this machine's own policy", async () => {
+    await expect(startMesh({ kind: "installed" }, join(scratch, "ledger"), new Set(), undefined, ["cache-ttl-1h"])).rejects.toThrow(/cannot be used with --installed/);
+  });
+
+  it("is a second MESH with its own ledger, compared with the pass-through and with default MESH", async () => {
+    const { claude } = stub({ replies: [{ match: "capital city of Australia", reply: "Canberra" }] });
+    const started: Array<{ ledgerDir: string; levers: string[] | undefined }> = [];
+    const cleanup = new Cleanup();
+    try {
+      await runSandbox(
+        options(claude, { tasks: ["lean-control"], paths: ["passthrough", "mesh", "mesh+cache-ttl-1h"] }), cleanup,
+        fakeDeps({
+          startMesh: async (_target, ledgerDir, _live, _upstream, levers) => {
+            started.push({ ledgerDir, levers });
+            mkdirSync(ledgerDir, { recursive: true });
+            return { url: FAKE_MESH_URL, stop: () => {}, healthy: async () => true, ledgerDir };
+          },
+        }),
+      );
+    } finally { cleanup.run(); }
+    expect(started.map((one) => one.levers)).toEqual([undefined, ["cache-ttl-1h"]]);
+    expect(started[0]!.ledgerDir).not.toBe(started[1]!.ledgerDir);
+    const rows = readRows(join(scratch, "out", "runs.jsonl")) as RunRow[];
+    expect(rows.filter((written) => written.path === "mesh+cache-ttl-1h").map((written) => written.meshLedger)).toEqual([{ requests: 0, levers: {} }, { requests: 0, levers: {} }]);
+    expect(rows.every((written) => written.rival === undefined)).toBe(true);
+    const text = buildReports(rows).map((report) => renderReport(report)).join("\n");
+    expect(text).toContain("mesh+cache-ttl-1h against pass-through");
+    expect(text).toContain("mesh+cache-ttl-1h against mesh");
+  }, 60_000);
+});
+
+describe("a naive agent (--naive-agent)", () => {
+  it("takes every cache mark out of a request and nothing else", () => {
+    const body = {
+      model: "claude-haiku-4-5", max_tokens: 10, cache_control: { type: "ephemeral" },
+      system: [{ type: "text", text: "You are terse.", cache_control: { type: "ephemeral", ttl: "1h" } }],
+      tools: [{ name: "look", description: "Look.", input_schema: { type: "object", properties: { cache_control: { type: "string" } } }, cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }, { type: "tool_result", tool_use_id: "t", content: [{ type: "text", text: "x", cache_control: { type: "ephemeral" } }] }] }],
+      metadata: { cache_control: "not a mark: metadata is left alone" },
+    };
+    const { body: out, removed } = stripCacheMarks(body) as { body: typeof body; removed: number };
+    // The tool's own schema happens to have a property of that name; it is under `tools`, so it goes too.
+    expect(removed).toBe(6);
+    expect(JSON.stringify(out.system) + JSON.stringify(out.messages)).not.toContain("cache_control");
+    expect(out.system[0]!.text).toBe("You are terse.");
+    expect(out.messages[0]!.content[0]).toEqual({ type: "text", text: "hi" });
+    expect(out.metadata).toEqual(body.metadata);
+    expect(out.model).toBe("claude-haiku-4-5");
+    expect(stripCacheMarks("text")).toEqual({ body: "text", removed: 0 });
+  });
+
+  it("sits in front of a path: marks out, headers and everything else through", async () => {
+    const seen: Array<{ url: string; auth: string | undefined; body: string }> = [];
+    const behind = http.createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        seen.push({ url: request.url ?? "", auth: request.headers.authorization, body: Buffer.concat(chunks).toString("utf8") });
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end("{\"ok\":true}");
+      });
+    });
+    const port = await freePort();
+    await new Promise<void>((done) => behind.listen(port, "127.0.0.1", () => done()));
+    const front = await startNaiveFront(await freePort(), () => `http://127.0.0.1:${port}`);
+    try {
+      const sent = { model: "m", system: [{ type: "text", text: "s", cache_control: { type: "ephemeral" } }], messages: [{ role: "user", content: "hi" }] };
+      const answer = await fetch(`${front.url}/v1/messages?beta=true`, { method: "POST", headers: { authorization: "Bearer login", "content-type": "application/json" }, body: JSON.stringify(sent) });
+      expect(await answer.json()).toEqual({ ok: true });
+      await fetch(`${front.url}/v1/models`, { headers: { authorization: "Bearer login" } });
+      expect(seen.map((one) => one.url)).toEqual(["/v1/messages?beta=true", "/v1/models"]);
+      expect(seen.every((one) => one.auth === "Bearer login")).toBe(true);
+      expect(JSON.parse(seen[0]!.body)).toEqual({ model: "m", system: [{ type: "text", text: "s" }], messages: [{ role: "user", content: "hi" }] });
+      expect(front.stats).toEqual({ requests: 1, marksRemoved: 1 });
+    } finally { front.stop(); behind.close(); behind.closeAllConnections(); }
+  });
+
+  it("is refused with the direct path, and its runs are kept apart in the report", async () => {
+    const { claude } = stub({ replies: [{ match: "capital city of Australia", reply: "Canberra" }] });
+    const cleanup = new Cleanup();
+    try {
+      await expect(runSandbox(options(claude, { tasks: ["lean-control"], paths: ["direct", "mesh"], naiveAgent: true }), cleanup, fakeDeps())).rejects.toThrow(/cannot be used with the direct path/);
+    } finally { cleanup.run(); }
+    expect(parseRunnerArgs(["--naive-agent"]).naiveAgent).toBe(true);
+    const plain = row({ path: "mesh", round: "r1", costUsd: 0.01 });
+    const naive = row({ path: "mesh", round: "r2", costUsd: 0.01, conditions: { ...plain.conditions, naive: true } });
+    const reports = buildReports([plain, naive]);
+    expect(reports).toHaveLength(2);
+    expect(reports.map((report) => renderReport(report)).filter((text) => text.includes("naive agent"))).toHaveLength(1);
   }, 60_000);
 });
 
