@@ -1477,6 +1477,19 @@ describe("MESH with a lever switched on (mesh+<lever>)", () => {
     expect(() => variantLevers("mesh+nope@x=1")).toThrow(/no lever called nope/);
   });
 
+  it("carries a list of names after @, joined by colons", () => {
+    const trim = "mesh+tool-schema-description-trim@tools=Agent:Workflow";
+    expect(variantPolicy(variantLevers(trim), "2026-12-02T00:00:00.000Z").levers.at(-1))
+      .toEqual({ lever: "tool-schema-description-trim", class: "lossless", params: { tools: ["Agent", "Workflow"] } });
+    // The lever that needs a list can now be given one; a single name ends with a colon.
+    const drop = "mesh+unused-tool-removal@tools=Agent:";
+    expect(variantPolicy(variantLevers(drop), "2026-12-02T00:00:00.000Z").levers.at(-1))
+      .toEqual({ lever: "unused-tool-removal", class: "lossless", params: { tools: ["Agent"] } });
+    expect(() => variantLevers("mesh+unused-tool-removal")).toThrow(/needs parameters/);
+    expect(() => variantLevers("mesh+unused-tool-removal@tools=:")).toThrow(/name=number or name=first:second/);
+    expect(parseRunnerArgs(["--paths", `passthrough,${trim},${drop}`]).paths).toEqual(["passthrough", trim, drop]);
+  });
+
   it("is never started against this machine's own policy", async () => {
     await expect(startMesh({ kind: "installed" }, join(scratch, "ledger"), new Set(), undefined, ["cache-ttl-1h"])).rejects.toThrow(/cannot be used with --installed/);
   });

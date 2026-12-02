@@ -119,11 +119,13 @@ levers (`mesh+a+b` for two). The report compares it with the pass-through and
 with default MESH, and says from its ledger which levers acted. The levers
 are written into its policy as "lossless" so MESH's own gate does not
 withhold them; the sandbox's graders decide whether the answers held. It
-cannot be combined with `--installed`. A lever's numeric parameters go after
-it: `mesh+tool-schema-description-trim@maximumDescriptionTokens=100` (the
-lever's own default is 24 tokens a description). `output-cap` needs its
-parameter written this way; `unused-tool-removal` needs a list and is not
-supported.
+cannot be combined with `--installed`. A lever's parameters go after
+it: a number as `mesh+tool-schema-description-trim@maximumDescriptionTokens=100`
+(the lever's own default is 24 tokens a description), a list of names joined
+by colons as `mesh+unused-tool-removal@tools=Agent:Workflow:Skill`.
+`tool-schema-description-trim@tools=…` trims only the named tools'
+descriptions and leaves the rest whole. `output-cap` and
+`unused-tool-removal` do nothing without their parameter.
 
 ## An agent that does not cache
 
