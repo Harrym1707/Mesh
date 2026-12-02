@@ -302,6 +302,70 @@ export function observeWorkload(
   return { name, requests: n, segments, stableSegments };
 }
 
+/** One tool as Theo sees it across a stretch of traffic: a keyed hash, never a name. */
+export type ObservedTool = {
+  id: string;
+  /** Requests whose catalogue carried it. */
+  sentRequests: number;
+  /** Of those, requests whose history held a call to it. */
+  calledRequests: number;
+  /** Mean approximate tokens of its whole definition. */
+  tokensApprox: number;
+  /** Mean approximate tokens of its description fields. */
+  descriptionTokensApprox: number;
+};
+
+export type ToolUseProfile = {
+  /** Requests that carried a tool catalogue Theo could read per tool. */
+  requests: number;
+  /** Largest definitions first. */
+  tools: ObservedTool[];
+};
+
+/**
+ * OBSERVE, for tools — fold the per-tool blind features into which tools a
+ * workload sends and which it calls. A request's history holds every call the
+ * conversation has made so far, so a tool no request ever shows as called is
+ * one the workload did not use in the stretch observed. Names never appear:
+ * tools are told apart by keyed hash only.
+ */
+export function observeToolUse(features: readonly BlindFeatures[]): ToolUseProfile {
+  const byId = new Map<string, { sent: number; called: number; tokens: number; description: number }>();
+  let requests = 0;
+  for (const feature of features) {
+    if (feature.tools === undefined || feature.tools.length === 0) continue;
+    requests += 1;
+    for (const tool of feature.tools) {
+      const row = byId.get(tool.id) ?? { sent: 0, called: 0, tokens: 0, description: 0 };
+      row.sent += 1;
+      if (tool.called) row.called += 1;
+      row.tokens += tool.tokensApprox;
+      row.description += tool.descriptionTokensApprox;
+      byId.set(tool.id, row);
+    }
+  }
+  const tools = [...byId.entries()].map(([id, row]): ObservedTool => ({
+    id,
+    sentRequests: row.sent,
+    calledRequests: row.called,
+    tokensApprox: Math.round(row.tokens / row.sent),
+    descriptionTokensApprox: Math.round(row.description / row.sent),
+  })).sort((a, b) => b.tokensApprox - a.tokensApprox || a.id.localeCompare(b.id));
+  return { requests, tools };
+}
+
+/** How many requests a tool must have been sent in, uncalled, before Theo calls it unused. */
+export const UNUSED_TOOL_MINIMUM_REQUESTS = 20;
+
+/**
+ * The tools a workload sends and never calls, over enough requests to say so.
+ * A tool called even once is in use; a tool seen in too few requests is not
+ * yet known either way.
+ */
+export function unusedTools(profile: ToolUseProfile, minimumRequests = UNUSED_TOOL_MINIMUM_REQUESTS): ObservedTool[] {
+  return profile.tools.filter((tool) => tool.calledRequests === 0 && tool.sentRequests >= minimumRequests);
+}
+
 /** A fresh agent for a new customer: strict, lossless-only, nothing proven yet. */
 export function createTheoMemory(
   customer: string,

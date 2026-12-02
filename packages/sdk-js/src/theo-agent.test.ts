@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { WORKLOAD_ARCHETYPES } from "../../core/dist/src/savings-model.js";
 import type { TokenPrice } from "../../core/dist/src/cost.js";
-import { extractBlindFeatures } from "./blind-features.js";
+import { blindToolId, extractBlindFeatures } from "./blind-features.js";
 import { policyToReductionConfig } from "./theo-policy.js";
 import {
   DRIFT_WINDOW_EVENTS,
   acceptProposal,
   createTheoMemory,
+  observeToolUse,
   observeWorkload,
+  unusedTools,
   recentDriftRates,
   reconsiderLever,
   rejectProposal,
@@ -70,6 +72,44 @@ describe("Theo agent — memory and observe", () => {
     // tools + system are identical across turns -> a cacheable prefix.
     expect(profile.stableSegments).toContain("toolSchemas");
     expect(profile.stableSegments).toContain("systemPrompt");
+  });
+
+  it("observeToolUse finds the tools a workload sends and never calls, by keyed hash", () => {
+    const key = "deployment-key";
+    const tools = [
+      { name: "shell", description: "Run a command. ".repeat(40), input_schema: { type: "object" } },
+      { name: "read", description: "Read a file.", input_schema: { type: "object" } },
+      { name: "subagent", description: "Start another agent. ".repeat(60), input_schema: { type: "object" } },
+    ];
+    // A conversation that grows turn by turn and only ever calls `shell`, then `read`.
+    const turn = (calls: string[]): unknown => ({
+      model: "claude-haiku-4-5",
+      tools,
+      messages: [
+        { role: "user", content: "Fix it." },
+        ...calls.flatMap((name, index) => [
+          { role: "assistant", content: [{ type: "tool_use", id: `t${index}`, name, input: {} }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: `t${index}`, content: "ok" }] },
+        ]),
+      ],
+    });
+    const features = [turn([]), turn(["shell"]), turn(["shell", "read"]), turn(["shell", "read", "shell"])]
+      .map((request) => extractBlindFeatures(request, { hmacKey: key }));
+    const profile = observeToolUse(features);
+    expect(profile.requests).toBe(4);
+    expect(profile.tools.map((tool) => tool.id)).toEqual([blindToolId("subagent", key), blindToolId("shell", key), blindToolId("read", key)]); // largest first
+    const subagent = profile.tools[0]!;
+    expect(subagent).toMatchObject({ sentRequests: 4, calledRequests: 0 });
+    expect(profile.tools[1]).toMatchObject({ sentRequests: 4, calledRequests: 3 });
+    expect(profile.tools[2]).toMatchObject({ sentRequests: 4, calledRequests: 2 });
+
+    // Unused means sent and never called over enough requests: four is not enough by default.
+    expect(unusedTools(profile)).toEqual([]);
+    expect(unusedTools(profile, 4)).toEqual([subagent]);
+    expect(JSON.stringify(profile)).not.toContain("subagent");
+    // Records written before tools were observed carry no per-tool data and count for nothing.
+    const older = features.map(({ tools: _tools, ...rest }) => rest);
+    expect(observeToolUse(older)).toEqual({ requests: 0, tools: [] });
   });
 
   it("observeWorkload on no traffic is a safe empty profile", () => {
