@@ -71,6 +71,17 @@ describe("minifyToolSchemas", () => {
     expect(result.lossyTokensSaved).toBeGreaterThan(0);
   });
 
+  it("trims only the named tools' descriptions when told which, and leaves the others whole", () => {
+    const tools = [tool("lookup", LONG), tool("never_called", LONG)];
+    const result = minifyToolSchemas(tools, { descriptions: "truncate", maximumDescriptionTokens: 12, descriptionTools: ["never_called"] });
+    const [used, unused] = result.tools as Array<{ function: { description: string } }>;
+    expect(used!.function.description).toBe(LONG);
+    expect(unused!.function.description.length).toBeLessThan(LONG.length);
+    expect(result.changes.filter((change) => change.kind === "description").every((change) => change.at.startsWith("never_called"))).toBe(true);
+    // Named tools that are not in the catalogue change nothing.
+    expect(minifyToolSchemas(tools, { descriptions: "truncate", descriptionTools: ["absent"] }).lossyTokensSaved).toBe(0);
+  });
+
   it("truncates on a sentence boundary where one fits", () => {
     const result = minifyToolSchemas([tool("lookup", LONG)], {
       descriptions: "truncate",

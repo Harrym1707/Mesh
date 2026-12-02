@@ -65,6 +65,18 @@ describe("reduceRequest", () => {
     expect(trim.lossless).toBe(false);
   });
 
+  it("trims only the named tools when the trim says which, and nothing when none of them is sent", () => {
+    const names = ["lookup_0", "lookup_1"]; // the catalogue's two tools, in the OpenAI function shape
+    const everything = reduceRequest(request(), { toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 8 } });
+    const one = reduceRequest(request(), { toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 8, onlyTools: [names[0]!] } });
+    const saved = (summary: MeshReductionSummary): number =>
+      summary.changes.find((change) => change.lever === "tool-schema-description-trim")?.estimatedTokensSaved ?? 0;
+    expect(saved(one.summary)).toBeGreaterThan(0);
+    expect(saved(one.summary)).toBeLessThan(saved(everything.summary));
+    const none = reduceRequest(request(), { toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 8, onlyTools: ["not-sent"] } });
+    expect(none.summary.changes.some((change) => change.lever === "tool-schema-description-trim")).toBe(false);
+  });
+
   it("removes an exactly duplicated context block", () => {
     const withDuplicate = request({
       input: [{ role: "user", content: `${BLOCK}\n\n${BLOCK}\n\nWhy was my refund delayed?` }],

@@ -25,6 +25,16 @@ import {
 const AT = "2026-10-29T00:00:00.000Z";
 
 describe("Theo policy", () => {
+  it("a description trim that names tools trims only those", () => {
+    const p = defaultPolicy("u1", AT);
+    p.levers.push({ lever: "tool-schema-description-trim", class: "lossless", params: { tools: ["Agent", "Workflow"], maximumDescriptionTokens: 24 } });
+    expect(policyToReductionConfig(p).toolSchemas).toEqual({ descriptions: "truncate", maximumDescriptionTokens: 24, onlyTools: ["Agent", "Workflow"] });
+    // With no names it trims every tool, as before.
+    const all = defaultPolicy("u1", AT);
+    all.levers.push({ lever: "tool-schema-description-trim", class: "lossless" });
+    expect(policyToReductionConfig(all).toolSchemas).toEqual({ descriptions: "truncate" });
+  });
+
   it("a new user's default policy is STRICT and lossless-only", () => {
     const p = defaultPolicy("u1", AT);
     expect(p.qualityCeilingPercent).toBe(2);

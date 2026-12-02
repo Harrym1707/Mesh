@@ -80,6 +80,11 @@ export type MeshTokenReductionConfig = {
   toolSchemas?: boolean | {
     descriptions?: "keep" | "truncate" | "drop";
     maximumDescriptionTokens?: number;
+    /**
+     * Trim only these tools' descriptions (the ones the workload never calls)
+     * and leave every other description whole. Omit to trim them all.
+     */
+    onlyTools?: readonly string[];
   };
   /**
    * Drop whole tool definitions by name — the "unused-tool removal" lever. A
@@ -1204,6 +1209,9 @@ export function reduceRequestWithCounter(
         descriptions: (toolOptions.descriptions as "keep" | "truncate" | "drop" | undefined) ?? "keep",
         ...(typeof toolOptions.maximumDescriptionTokens === "number"
           ? { maximumDescriptionTokens: toolOptions.maximumDescriptionTokens }
+          : {}),
+        ...(Array.isArray(toolOptions.onlyTools)
+          ? { descriptionTools: toolOptions.onlyTools.filter((name): name is string => typeof name === "string") }
           : {}),
       });
       const saved = minified.tokensBefore - minified.tokensAfter;
