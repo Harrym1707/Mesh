@@ -127,6 +127,31 @@ by colons as `mesh+unused-tool-removal@tools=Agent:Workflow:Skill`.
 descriptions and leaves the rest whole. `output-cap` and
 `unused-tool-removal` do nothing without their parameter.
 
+## What Theo chooses for himself
+
+`--paths passthrough,mesh+theo` tests what Theo picks, not what a person
+picked. One MESH starts in an empty home on the default policy. Each task is
+run through it once, unrecorded, so Theo has traffic to watch. Then one cycle
+of Theo runs over what MESH spooled (blind features only: counts and keyed
+hashes, never a prompt or a tool's name), his report and his queue are printed,
+and what he chose goes into that MESH's policy. The measured rounds then run
+on it like on any other path. His choice is also kept in `theo-choices.jsonl`
+beside `runs.jsonl`.
+
+```
+corepack pnpm sandbox --tasks coding-fix,rules --paths passthrough,mesh+theo --rounds 3
+```
+
+In the product a lever Theo wants is held back until his replay gate proves
+it, and the gate needs a provider key. The sandbox runs on a login, so here
+the graders are the proof: his choice is applied unproven, in the run's own
+throwaway home. Of his queue only the levers whose settings he worked out from
+this workload are applied: today the tool-description trim, limited to the
+tools he saw sent and never called. His other candidates are logged; run one
+as `mesh+<lever>` to test it. Theo needs 20 requests with tools before he will
+call a tool unused, so a watching pass of very short tasks alone gives him
+nothing to choose.
+
 ## An agent that does not cache
 
 Claude Code marks its own requests for caching, so a cache lever has nothing
@@ -185,7 +210,9 @@ proportion to them.
   `limit` row, not a failure; `--loop` then sleeps until the stated reset (30
   minutes if none is given), and without `--loop` the runner stops (exit 2).
 - **Theo.** MESH is always started with `--no-theo`, and nothing here runs
-  `optimise`. Theo's auto-apply is forbidden on real traffic until its quality
+  `optimise`. The `mesh+theo` path runs one cycle of Theo at the `test` level
+  (he observes and queues; he never publishes) over a sandbox MESH's own
+  spool, and the sandbox applies his choice to that throwaway MESH only. Theo's auto-apply is forbidden on real traffic until its quality
   graders are validated.
 - **Policy.** A checkout or `--mesh-bin` build is started in an empty home, so
   it runs MESH's default policy: the report shows what a fresh install does.

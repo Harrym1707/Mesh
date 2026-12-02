@@ -22,6 +22,7 @@ import {
 } from "./rivals/index.js";
 import { startNaiveFront, type NaiveFront } from "./naive.js";
 import { identifyMesh, isVariantPath, readLedger, startMesh, variantLevers, type MeshTarget, type RunningMesh } from "./mesh.js";
+import { THEO_PATH, applyTheoChoice, theoChoose } from "./theo.js";
 import { rng } from "./fixtures.js";
 import { TASKS, drawTasks, selectTasks, weightedTasks } from "./tasks/index.js";
 import {
@@ -133,6 +134,7 @@ export function parseRunnerArgs(argv: string[]): RunnerOptions {
       const paths = value().split(",").map((path) => path.trim()).filter((path) => path !== "");
       for (const path of paths) {
         if (isRivalPath(path)) { findRival(rivalNameOf(path)); continue; } // fail now on a rival that does not exist
+        if (path === THEO_PATH) continue; // MESH with what Theo chooses after watching (see theo.ts)
         if (isVariantPath(path)) { variantLevers(path); continue; } // and on a lever that does not exist
         if (!(ALL_PATHS as readonly string[]).includes(path)) {
           throw new Error(`No path is called ${path}. Paths: ${ALL_PATHS.join(", ")}, and rival:<name> for ${RIVALS.map((rival) => rival.name).join(", ")}, and mesh+<lever> for MESH with a lever switched on.`);
@@ -212,6 +214,8 @@ export type RunnerDeps = {
   rivals: readonly RivalDefinition[];
   rivalsDir: string;
   startRival: typeof startRival;
+  /** One cycle of Theo over what a sandbox MESH spooled. Replaced in tests. */
+  theoChoose: typeof theoChoose;
   /** Asked before every run; true stops the loop after the current run. */
   stopRequested: () => boolean;
   onRow?: (row: Row) => void;
@@ -228,6 +232,7 @@ export function defaultDeps(): RunnerDeps {
     rivals: RIVALS,
     rivalsDir: DEFAULT_RIVALS_DIR,
     startRival,
+    theoChoose,
     stopRequested: () => false,
   };
 }
@@ -442,7 +447,8 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
   const variants = new Map<string, RunningMesh>();
   for (const [index, path] of options.paths.entries()) {
     if (!isVariantPath(path)) continue;
-    const running = await deps.startMesh(options.mesh, join(root, "variants", String(index), "ledger"), cleanup.live, undefined, variantLevers(path));
+    // Theo's MESH starts on the default policy: what he adds comes after he has watched (below).
+    const running = await deps.startMesh(options.mesh, join(root, "variants", String(index), "ledger"), cleanup.live, undefined, path === THEO_PATH ? [] : variantLevers(path));
     cleanup.rivals.push(running);
     variants.set(path, running);
     pathEnv[path] = { ANTHROPIC_BASE_URL: running.url, ...proxyEnv };
@@ -504,6 +510,47 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
   let consecutiveErrors = 0;
   let stopped: RunnerResult["stopped"] = "finished";
   let message = "";
+
+  // Theo's path. He cannot choose before he has seen traffic, so each task is
+  // run through his MESH once first. Those runs are not recorded: they are
+  // what he watches, not what is measured. Then one cycle of Theo runs over
+  // what MESH spooled, and what he chose goes into that MESH's policy.
+  const theoMesh = variants.get(THEO_PATH);
+  if (theoMesh?.ledgerDir !== undefined) {
+    const watched = mode === "weighted" ? weightedTasks(deps.tasks) : listed;
+    const env = { ...(pathEnv[THEO_PATH] ?? {}), ...naive(THEO_PATH) };
+    deps.log(`  theo: watching one pass of ${[...new Set(watched.map((task) => task.id))].join(", ")} before choosing (not recorded)`);
+    let seen = 0;
+    for (const task of new Set(watched)) {
+      if (deps.stopRequested()) break;
+      await budget.take();
+      const workdir = mkdtempSync(join(root, `${task.id}-watch-`));
+      try {
+        const tag = options.sharedCache ? undefined : newTag();
+        task.setup(workdir, tag !== undefined ? { tag } : {});
+        if (options.tokenReminder === "natural" && settledOn !== THEO_PATH) {
+          await runStep(options.claude, { model: options.model, workdir, step: SETTLE_STEP, resume: null, persistSession: false }, env, cleanup.live);
+        }
+        settledOn = THEO_PATH;
+        const watchedRun = await attempt(task, workdir, options, env, cleanup, deps.price, tag);
+        if (watchedRun.kind === "limit") { deps.log(`  theo: the login reached its usage limit while he was watching (${watchedRun.message})`); break; }
+        seen += 1;
+      } finally {
+        removeSessionFolders(root, workdir);
+        rmSync(workdir, { recursive: true, force: true });
+      }
+    }
+    const choice = await deps.theoChoose(theoMesh.ledgerDir);
+    const chosenAt = deps.now().toISOString();
+    applyTheoChoice(theoMesh.ledgerDir, choice, chosenAt);
+    for (const line of choice.report.split("\n")) deps.log(`  theo: ${line}`);
+    for (const candidate of choice.queue) deps.log(`  theo: queued ${candidate.lever}: ${candidate.rationale}`);
+    deps.log(choice.applied.length > 0
+      ? `  theo: applied to his MESH for the measured rounds: ${choice.applied.map((lever) => lever.lever).join(", ")}`
+      : "  theo: chose nothing he could apply from what he saw, so his path runs MESH's defaults");
+    // What he chose, kept beside the runs: tools appear as keyed hashes only.
+    appendFileSync(join(options.out, "theo-choices.jsonl"), `${JSON.stringify({ at: chosenAt, invocation, watched: seen, queue: choice.queue, applied: choice.applied })}\n`);
+  }
 
   rounds: for (let round = 1; options.loop || round <= options.rounds; round += 1) {
     const roundId = `${invocation}-r${round}`;

@@ -17,6 +17,7 @@ import { captureTo, digestRequest, redactBody, redactHeaders, redactText, respon
 import { captureDiff, firstDifference, readSessions } from "./capture-diff.js";
 import { SETTLE_STEP, claudeArgs, claudeEnv, readOutcome, tagLine } from "./claude.js";
 import { isVariantPath, readLedger, startMesh, variantLevers, variantPolicy } from "./mesh.js";
+import { THEO_PATH, applyTheoChoice, meshHomeFor } from "./theo.js";
 import { random, rng } from "./fixtures.js";
 import { startNaiveFront, stripCacheMarks } from "./naive.js";
 import { buildReports, cacheStateDiffers, compare, filterRows, median, quantile, readRows, readRunsFile, renderReport, reportText } from "./report.js";
@@ -1519,6 +1520,66 @@ describe("MESH with a lever switched on (mesh+<lever>)", () => {
     expect(text).toContain("mesh+cache-ttl-1h against pass-through");
     expect(text).toContain("mesh+cache-ttl-1h against mesh");
   }, 60_000);
+});
+
+describe("MESH with what Theo chooses (mesh+theo)", () => {
+  it("lets him watch one unrecorded pass of each task, then applies what he chose to his own MESH", async () => {
+    const { claude, calls } = stub({ replies: [{ match: "capital city of Australia", reply: "Canberra" }] });
+    const started: Array<{ ledgerDir: string; levers: string[] | undefined }> = [];
+    const asked: string[] = [];
+    const logged: string[] = [];
+    const lever = { lever: "tool-schema-description-trim", class: "lossless" as const, params: { toolIds: ["hash-of-an-unused-tool"] } };
+    const cleanup = new Cleanup();
+    let policyAfter = "";
+    try {
+      await runSandbox(
+        options(claude, { tasks: ["lean-control"], paths: ["passthrough", "mesh+theo"] }), cleanup,
+        fakeDeps({
+          log: (line) => { logged.push(line); },
+          startMesh: async (_target, ledgerDir, _live, _upstream, levers) => {
+            started.push({ ledgerDir, levers });
+            mkdirSync(ledgerDir, { recursive: true });
+            return { url: FAKE_MESH_URL, stop: () => {}, healthy: async () => true, ledgerDir };
+          },
+          theoChoose: async (ledgerDir) => {
+            asked.push(ledgerDir);
+            return { report: "Theo — sandbox (autonomy: test)\nTOOLS: 14 sent, 4 called", queue: [{ lever: lever.lever, rationale: "10 of 14 tools were never called", params: lever.params }], applied: [lever] };
+          },
+          onRow: () => {
+            // Read while the run's folder still exists: it is removed at the end.
+            const path = join(meshHomeFor(started[0]!.ledgerDir), ".mesh", "theo-policy.json");
+            if (existsSync(path)) policyAfter = readFileSync(path, "utf8");
+          },
+        }),
+      );
+    } finally { cleanup.run(); }
+
+    // His MESH starts on the default policy, and he is asked once, about that MESH's ledger.
+    expect(started.map((one) => one.levers)).toEqual([[]]);
+    expect(asked).toEqual([started[0]!.ledgerDir]);
+    // One watching call, then the four measured runs (two paths, two phases). Only the four are recorded.
+    expect(calls()).toHaveLength(5);
+    const rows = readRows(join(scratch, "out", "runs.jsonl")) as RunRow[];
+    expect(rows.map((row) => row.path).sort()).toEqual(["mesh+theo", "mesh+theo", "passthrough", "passthrough"]);
+    // What he chose is in his MESH's policy, on top of the defaults.
+    const policy = JSON.parse(policyAfter) as { levers: Array<{ lever: string; params?: unknown }> };
+    expect(policy.levers.map((one) => one.lever)).toEqual(["tool-schema-compaction", "duplicate-context-removal", "cache-prefix-repair", "tool-schema-description-trim"]);
+    expect(policy.levers.at(-1)).toEqual(lever);
+    expect(logged.join("\n")).toContain("theo: watching one pass of lean-control before choosing (not recorded)");
+    expect(logged.join("\n")).toContain("theo: applied to his MESH for the measured rounds: tool-schema-description-trim");
+    const kept = readFileSync(join(scratch, "out", "theo-choices.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { watched: number; applied: unknown[] });
+    expect(kept.at(-1)).toMatchObject({ watched: 1, applied: [lever] });
+    expect(buildReports(rows).map((report) => renderReport(report)).join("\n")).toContain("mesh+theo against pass-through");
+  }, 60_000);
+
+  it("is a path name of its own, not a lever called theo", () => {
+    expect(parseRunnerArgs(["--paths", "passthrough,mesh+theo"]).paths).toEqual(["passthrough", "mesh+theo"]);
+    expect(THEO_PATH).toBe("mesh+theo");
+    // Nothing to apply leaves the default policy as it is.
+    const ledgerDir = join(workdir("theo-none"), "ledger");
+    const path = applyTheoChoice(ledgerDir, { report: "", queue: [], applied: [] }, "2026-12-02T00:00:00.000Z");
+    expect((JSON.parse(readFileSync(path, "utf8")) as { levers: unknown[]; version: number })).toMatchObject({ version: 1, levers: variantPolicy([], "2026-12-02T00:00:00.000Z").levers });
+  });
 });
 
 describe("a naive agent (--naive-agent)", () => {
