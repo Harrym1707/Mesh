@@ -92,10 +92,14 @@ function applyLever(config: MeshTokenReductionConfig, lever: TheoLever): void {
       // `tools` names the tools the workload never calls: only their
       // descriptions are trimmed, and the ones in use stay whole.
       const only = Array.isArray(p.tools) ? p.tools.filter((name): name is string => typeof name === "string") : [];
+      // `toolIds` is the same list as Theo writes it: keyed hashes, no names.
+      // Present but empty means nothing is left to trim, never "trim them all".
+      const onlyIds = Array.isArray(p.toolIds) ? p.toolIds.filter((id): id is string => typeof id === "string") : undefined;
       config.toolSchemas = {
         descriptions: "truncate",
         ...(typeof p.maximumDescriptionTokens === "number" ? { maximumDescriptionTokens: p.maximumDescriptionTokens } : {}),
         ...(only.length > 0 ? { onlyTools: only } : {}),
+        ...(onlyIds !== undefined ? { onlyToolIds: onlyIds } : {}),
       };
       return;
     }
@@ -104,6 +108,8 @@ function applyLever(config: MeshTokenReductionConfig, lever: TheoLever): void {
       // a gate proof (handled by policyToReductionConfig), never guessed.
       const names = Array.isArray(p.tools) ? p.tools.filter((name): name is string => typeof name === "string") : [];
       if (names.length > 0) config.dropTools = names;
+      const ids = Array.isArray(p.toolIds) ? p.toolIds.filter((id): id is string => typeof id === "string") : [];
+      if (ids.length > 0) config.dropToolIds = ids;
       return;
     }
     case "duplicate-context-removal":

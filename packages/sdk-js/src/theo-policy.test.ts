@@ -29,6 +29,16 @@ describe("Theo policy", () => {
     const p = defaultPolicy("u1", AT);
     p.levers.push({ lever: "tool-schema-description-trim", class: "lossless", params: { tools: ["Agent", "Workflow"], maximumDescriptionTokens: 24 } });
     expect(policyToReductionConfig(p).toolSchemas).toEqual({ descriptions: "truncate", maximumDescriptionTokens: 24, onlyTools: ["Agent", "Workflow"] });
+    // Theo's form: keyed hashes. An empty list is kept as a list, so it trims nothing.
+    const byId = defaultPolicy("u1", AT);
+    byId.levers.push({ lever: "tool-schema-description-trim", class: "lossless", params: { toolIds: ["a1", "b2"] } });
+    expect(policyToReductionConfig(byId).toolSchemas).toEqual({ descriptions: "truncate", onlyToolIds: ["a1", "b2"] });
+    const none = defaultPolicy("u1", AT);
+    none.levers.push({ lever: "tool-schema-description-trim", class: "lossless", params: { toolIds: [] } });
+    expect(policyToReductionConfig(none).toolSchemas).toEqual({ descriptions: "truncate", onlyToolIds: [] });
+    const drop = defaultPolicy("u1", AT);
+    drop.levers.push({ lever: "unused-tool-removal", class: "lossless", params: { toolIds: ["a1"] } });
+    expect(policyToReductionConfig(drop).dropToolIds).toEqual(["a1"]);
     // With no names it trims every tool, as before.
     const all = defaultPolicy("u1", AT);
     all.levers.push({ lever: "tool-schema-description-trim", class: "lossless" });

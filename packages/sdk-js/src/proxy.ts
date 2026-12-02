@@ -11,7 +11,7 @@ import { normalizeProviderUsage, responseServiceTier } from "../../core/dist/src
 import { responseText } from "./replay-gate.js";
 import { CachePrefixVolatilityGuard } from "./cache-volatility-guard.js";
 import { reduceRequest, type MeshTokenReductionConfig } from "./reduce-request.js";
-import { extractBlindFeatures } from "./blind-features.js";
+import { blindToolId, extractBlindFeatures } from "./blind-features.js";
 import { ConversationPolicyPins } from "./conversation-policy-pins.js";
 import { createSavingsLedger, type SavingsLedger } from "./savings-ledger.js";
 import type { MeshRequestEvent } from "./types.js";
@@ -350,6 +350,14 @@ export function startMeshProxy(options: MeshProxyOptions): Promise<MeshProxy> {
       } catch {
         // Pinning is a saving, never a dependency: on any failure the current policy applies.
       }
+    }
+    // A policy that names tools by keyed hash needs the key to find them in a
+    // request. Only the proxy holds it.
+    const namesToolsById = base.dropToolIds !== undefined ||
+      (typeof base.toolSchemas === "object" && base.toolSchemas.onlyToolIds !== undefined);
+    if (namesToolsById && base.toolIdOf === undefined && options.blindFeaturesKey !== undefined) {
+      const key = options.blindFeaturesKey;
+      base = { ...base, toolIdOf: (name) => blindToolId(name, key) };
     }
     if (base.cacheTtl !== undefined && base.cacheVolatilityGuard === undefined) {
       volatilityGuard ??= new CachePrefixVolatilityGuard();
