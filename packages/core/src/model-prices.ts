@@ -347,5 +347,12 @@ export const publishedModelPrices: PriceCatalogue = validatePriceCatalogue({
  * request.
  */
 export function anthropicCacheableMinimumTokens(modelId: string): number {
+  // Models whose documented minimum is above their class default (Anthropic's
+  // prompt caching page, read 2026-11-30): 4,096 for Haiku 4.5, Opus 4.5 and
+  // Opus 4.6; 2,048 for Opus 4.7 and Mythos Preview. The same page lists 512
+  // for the 5.x models from Haiku 5.5 up; those stay on the class default
+  // here, which only withholds a stamp that would have worked.
+  if (/haiku-4-5|opus-4-5|opus-4-6/i.test(modelId)) return 4096;
+  if (/opus-4-7|mythos-preview/i.test(modelId)) return 2048;
   return /haiku/i.test(modelId) ? 2048 : 1024;
 }
