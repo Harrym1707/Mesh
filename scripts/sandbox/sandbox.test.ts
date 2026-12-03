@@ -1617,6 +1617,29 @@ describe("MESH with what Theo chooses (mesh+theo)", () => {
     expect(buildReports(rows).map((report) => renderReport(report)).join("\n")).toContain("mesh+theo against pass-through");
   }, 60_000);
 
+  it("watches as many passes as asked, and says plainly when he chose nothing", async () => {
+    const { claude, calls } = stub({ replies: [{ match: "capital city of Australia", reply: "Canberra" }] });
+    const logged: string[] = [];
+    const cleanup = new Cleanup();
+    try {
+      await runSandbox(
+        options(claude, { tasks: ["lean-control"], paths: ["passthrough", "mesh+theo"], theoPasses: 3 }), cleanup,
+        fakeDeps({
+          log: (line) => { logged.push(line); },
+          startMesh: async (_target, ledgerDir) => { mkdirSync(ledgerDir, { recursive: true }); return { url: FAKE_MESH_URL, stop: () => {}, healthy: async () => true, ledgerDir }; },
+          theoChoose: async () => ({ report: "Theo — sandbox", queue: [{ lever: "output-effort-low", rationale: "generic" }], applied: [] }),
+        }),
+      );
+    } finally { cleanup.run(); }
+    expect(calls()).toHaveLength(3 + 4); // three watching calls, then two paths in two phases
+    const text = logged.join("\n");
+    expect(text).toContain("theo: watching 3 passes of lean-control before choosing (not recorded)");
+    expect(text).toContain("theo: WARNING he chose nothing he could apply");
+    expect(text).toContain("its figures say nothing about Theo");
+    expect(parseRunnerArgs(["--theo-passes", "2"]).theoPasses).toBe(2);
+    expect(() => parseRunnerArgs(["--theo-passes", "0"])).toThrow();
+  }, 60_000);
+
   it("is a path name of its own, not a lever called theo", () => {
     expect(parseRunnerArgs(["--paths", "passthrough,mesh+theo"]).paths).toEqual(["passthrough", "mesh+theo"]);
     expect(THEO_PATH).toBe("mesh+theo");

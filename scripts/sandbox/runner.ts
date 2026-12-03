@@ -53,6 +53,8 @@ export type RunnerOptions = {
   rounds: number;
   loop: boolean;
   maxRunsPerHour: number;
+  /** With the mesh+theo path: how many times each task is run for Theo to watch before he chooses. */
+  theoPasses: number;
   claude: string;
   model: string;
   out: string;
@@ -77,7 +79,7 @@ export type RunnerOptions = {
 
 export function defaultOptions(): RunnerOptions {
   return {
-    all: false, perRound: DEFAULT_PER_ROUND, paths: [...ALL_PATHS], rounds: 1, loop: false, maxRunsPerHour: DEFAULT_MAX_RUNS_PER_HOUR,
+    all: false, perRound: DEFAULT_PER_ROUND, paths: [...ALL_PATHS], rounds: 1, loop: false, maxRunsPerHour: DEFAULT_MAX_RUNS_PER_HOUR, theoPasses: 1,
     claude: "claude", model: DEFAULT_MODEL, out: DEFAULT_OUT, mesh: { kind: "checkout" },
     toolSearch: true, json: false, dryRun: false, tokenReminder: "natural", sharedCache: false, naiveAgent: false,
   };
@@ -95,6 +97,8 @@ export const RUN_USAGE = `Usage: corepack pnpm sandbox [options]
   --rounds N                how many rounds (default 1)
   --loop                    rounds for ever, until stopped
   --max-runs-per-hour N     default ${DEFAULT_MAX_RUNS_PER_HOUR}; a run is one task on one path in one phase
+  --theo-passes N           with the mesh+theo path: how many times each task is run for Theo to watch
+                            before he chooses (default 1; he needs 20 requests with tools)
   --model <id>              default ${DEFAULT_MODEL}
   --claude <path>           default: claude on PATH
   --installed               test ~/.mesh/bin/mesh instead of this checkout
@@ -153,6 +157,7 @@ export function parseRunnerArgs(argv: string[]): RunnerOptions {
     else if (key === "--rounds") options.rounds = positiveInteger(key, value());
     else if (key === "--loop") options.loop = true;
     else if (key === "--max-runs-per-hour") options.maxRunsPerHour = positiveInteger(key, value());
+    else if (key === "--theo-passes") options.theoPasses = positiveInteger(key, value());
     else if (key === "--model") options.model = value();
     else if (key === "--claude") options.claude = value();
     else if (key === "--installed") options.mesh = { kind: "installed" };
@@ -517,27 +522,35 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
   // what MESH spooled, and what he chose goes into that MESH's policy.
   const theoMesh = variants.get(THEO_PATH);
   if (theoMesh?.ledgerDir !== undefined) {
-    const watched = mode === "weighted" ? weightedTasks(deps.tasks) : listed;
+    const watched = [...new Set(mode === "weighted" ? weightedTasks(deps.tasks) : listed)];
     const env = { ...(pathEnv[THEO_PATH] ?? {}), ...naive(THEO_PATH) };
-    deps.log(`  theo: watching one pass of ${[...new Set(watched.map((task) => task.id))].join(", ")} before choosing (not recorded)`);
+    const passes = options.theoPasses;
+    deps.log(`  theo: watching ${passes === 1 ? "one pass" : `${passes} passes`} of ${watched.map((task) => task.id).join(", ")} before choosing (not recorded)`);
     let seen = 0;
-    for (const task of new Set(watched)) {
-      if (deps.stopRequested()) break;
-      await budget.take();
-      const workdir = mkdtempSync(join(root, `${task.id}-watch-`));
-      try {
-        const tag = options.sharedCache ? undefined : newTag();
-        task.setup(workdir, tag !== undefined ? { tag } : {});
-        if (options.tokenReminder === "natural" && settledOn !== THEO_PATH) {
-          await runStep(options.claude, { model: options.model, workdir, step: SETTLE_STEP, resume: null, persistSession: false }, env, cleanup.live);
+    let incomplete = 0;
+    watching: for (let pass = 0; pass < passes; pass += 1) {
+      for (const task of watched) {
+        if (deps.stopRequested()) break watching;
+        await budget.take();
+        const workdir = mkdtempSync(join(root, `${task.id}-watch-`));
+        try {
+          const tag = options.sharedCache ? undefined : newTag();
+          task.setup(workdir, tag !== undefined ? { tag } : {});
+          if (options.tokenReminder === "natural" && settledOn !== THEO_PATH) {
+            await runStep(options.claude, { model: options.model, workdir, step: SETTLE_STEP, resume: null, persistSession: false }, env, cleanup.live);
+          }
+          settledOn = THEO_PATH;
+          const watchedRun = await attempt(task, workdir, options, env, cleanup, deps.price, tag);
+          if (watchedRun.kind === "limit") { deps.log(`  theo: the login reached its usage limit while he was watching (${watchedRun.message})`); break watching; }
+          seen += 1;
+          if (watchedRun.error !== null) {
+            incomplete += 1;
+            deps.log(`  theo: WARNING a watching run of ${task.id} did not complete (${watchedRun.error}); he saw only part of it`);
+          }
+        } finally {
+          removeSessionFolders(root, workdir);
+          rmSync(workdir, { recursive: true, force: true });
         }
-        settledOn = THEO_PATH;
-        const watchedRun = await attempt(task, workdir, options, env, cleanup, deps.price, tag);
-        if (watchedRun.kind === "limit") { deps.log(`  theo: the login reached its usage limit while he was watching (${watchedRun.message})`); break; }
-        seen += 1;
-      } finally {
-        removeSessionFolders(root, workdir);
-        rmSync(workdir, { recursive: true, force: true });
       }
     }
     const choice = await deps.theoChoose(theoMesh.ledgerDir);
@@ -547,9 +560,10 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
     for (const candidate of choice.queue) deps.log(`  theo: queued ${candidate.lever}: ${candidate.rationale}`);
     deps.log(choice.applied.length > 0
       ? `  theo: applied to his MESH for the measured rounds: ${choice.applied.map((lever) => lever.lever).join(", ")}`
-      : "  theo: chose nothing he could apply from what he saw, so his path runs MESH's defaults");
+      : `  theo: WARNING he chose nothing he could apply from what he saw, so ${THEO_PATH} runs MESH's defaults: its figures say nothing about Theo.` +
+        (incomplete > 0 ? " Watching runs did not complete." : " He needs 20 requests with tools to call a tool unused: try --theo-passes 2, or more tasks."));
     // What he chose, kept beside the runs: tools appear as keyed hashes only.
-    appendFileSync(join(options.out, "theo-choices.jsonl"), `${JSON.stringify({ at: chosenAt, invocation, watched: seen, queue: choice.queue, applied: choice.applied })}\n`);
+    appendFileSync(join(options.out, "theo-choices.jsonl"), `${JSON.stringify({ at: chosenAt, invocation, watched: seen, incomplete, queue: choice.queue, applied: choice.applied })}\n`);
   }
 
   rounds: for (let round = 1; options.loop || round <= options.rounds; round += 1) {

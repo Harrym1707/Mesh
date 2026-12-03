@@ -149,8 +149,10 @@ throwaway home. Of his queue only the levers whose settings he worked out from
 this workload are applied: today the tool-description trim, limited to the
 tools he saw sent and never called. His other candidates are logged; run one
 as `mesh+<lever>` to test it. Theo needs 20 requests with tools before he will
-call a tool unused, so a watching pass of very short tasks alone gives him
-nothing to choose.
+call a tool unused. One pass of the coding task alone gave him 17, so he chose
+nothing: `--theo-passes 2` runs each task twice for him to watch. When he
+chooses nothing, or a watching run does not complete, the log says so with a
+WARNING, because the path is then plain default MESH.
 
 ## An agent that does not cache
 
