@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTheoMemory, type TheoMemory } from "../../sdk-js/src/theo-agent.js";
 import { defaultTheoMemoryPath, loadTheoMemory, saveTheoMemory } from "../../sdk-js/src/theo-agent-store.js";
 import type { TheoPolicyBundle } from "../../sdk-js/src/theo-policy.js";
-import { parseDuration, readGateKey, resolveQualityCeiling, routeScopeProblem, runTheoDecision, theoWatch, type TheoRunOptions } from "./theo.js";
+import { blindToolId, extractBlindFeatures } from "../../sdk-js/src/blind-features.js";
+import { parseDuration, readBlindKey, readGateKey, resolveQualityCeiling, routeScopeProblem, runTheoDecision, runTheoOnce, theoWatch, type TheoRunOptions } from "./theo.js";
 
 describe("mesh theo — interval parsing", () => {
   it("parses units and a bare seconds number", () => {
@@ -226,3 +227,54 @@ describe("mesh theo — answering proposals from the command line", () => {
     expect(() => runTheoDecision({ ...options, customer: "nobody", listProposals: true })).toThrow(/has not run/);
   });
 });
+
+describe("mesh theo — a cycle over traffic that carries tools", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("sees which tools go unused and queues a trim of those alone, without ever holding a name", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mesh-tooluse-"));
+    const ledgerDir = join(root, ".mesh", "ledger");
+    mkdirSync(ledgerDir, { recursive: true });
+    const key = "the-key-mesh-start-wrote";
+    writeFileSync(join(root, ".mesh", "blind.key"), `${key}\n`, { mode: 0o600 });
+    expect(readBlindKey(ledgerDir)).toBe(key);
+
+    // What `mesh start` spools for an agent that sends three tools and calls one of them.
+    const tools = [
+      { name: "run_shell", description: "Run a command. Never force a push. ".repeat(60), input_schema: { type: "object" } },
+      { name: "start_subagent", description: "Start another agent to work in parallel. ".repeat(60), input_schema: { type: "object" } },
+      { name: "schedule_wakeup", description: "Wake later to check on something. ".repeat(30), input_schema: { type: "object" } },
+    ];
+    const lines: string[] = [];
+    for (let turn = 0; turn < 24; turn += 1) {
+      const request = {
+        model: "claude-haiku-4-5",
+        system: "You are a coding agent.",
+        tools,
+        messages: [
+          { role: "user", content: "Fix the failing test." },
+          ...Array.from({ length: turn }, (_, index) => [
+            { role: "assistant", content: [{ type: "tool_use", id: `t${index}`, name: "run_shell", input: { command: "npm test" } }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: `t${index}`, content: "1 failing" }] },
+          ]).flat(),
+        ],
+      };
+      lines.push(JSON.stringify({ requestId: `r${turn}`, applicationId: "proxy", timestamp: "2026-12-02T10:00:00.000Z", features: extractBlindFeatures(request, { hmacKey: key }) }));
+    }
+    writeFileSync(join(ledgerDir, "proxy-anthropic.features.jsonl"), `${lines.join("\n")}\n`);
+
+    const printed: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => { printed.push(String(line)); });
+    const result = await runTheoOnce({ ledgerDir, customer: "local", maxSamples: 20, apply: false, autonomy: "test" });
+    const trim = result!.memory.hypotheses.find((h) => h.lever === "tool-schema-description-trim");
+    expect(trim?.params).toEqual({ toolIds: [blindToolId("start_subagent", key), blindToolId("schedule_wakeup", key)].sort() });
+    const output = printed.join("\n");
+    expect(output).toContain("TOOLS: 3 sent, 1 called over 24 requests; 2 never called");
+    const saved = readFileSync(defaultTheoMemoryPath(ledgerDir, "local"), "utf8");
+    for (const name of ["run_shell", "start_subagent", "schedule_wakeup"]) {
+      expect(saved).not.toContain(name);
+      expect(output).not.toContain(name);
+    }
+  });
+});
+

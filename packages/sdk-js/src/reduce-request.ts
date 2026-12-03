@@ -3,6 +3,7 @@ import { anthropicCacheableMinimumTokens, publishedModelPrices } from "../../cor
 import { approximateTokenCount, compactJsonDocument, dedupeRepeatedBlocks, dedupeRepeatedLeadingBlock, type TokenCounter } from "../../core/dist/src/token-reduction.js";
 import { minifyToolSchemas } from "../../core/dist/src/tool-schema.js";
 import { resolveModelId } from "../../core/dist/src/price-catalogue.js";
+import { toolNameOf } from "./blind-features.js";
 
 /**
  * Reduce a request before it is sent.
@@ -80,7 +81,26 @@ export type MeshTokenReductionConfig = {
   toolSchemas?: boolean | {
     descriptions?: "keep" | "truncate" | "drop";
     maximumDescriptionTokens?: number;
+    /**
+     * Trim only these tools' descriptions (the ones the workload never calls)
+     * and leave every other description whole. Omit to trim them all.
+     */
+    onlyTools?: readonly string[];
+    /**
+     * The same, naming the tools by keyed hash instead (see `toolIdOf`). This
+     * is how Theo names tools: he observes which ones a workload never calls
+     * without ever holding their names. An empty list trims nothing.
+     */
+    onlyToolIds?: readonly string[];
   };
+  /**
+   * Turns a tool's name into the keyed hash Theo's observations use
+   * (`blindToolId` under the deployment's key). The proxy supplies it. Without
+   * it a list of tool ids matches no tool, so nothing named by id is touched.
+   */
+  toolIdOf?: (name: string) => string;
+  /** Tools to drop, named by keyed hash: `dropTools` as Theo can write it. */
+  dropToolIds?: readonly string[];
   /**
    * Drop whole tool definitions by name — the "unused-tool removal" lever. A
    * typical MCP server exposes 20-30 tools at 300-500 tokens each, and six
@@ -1169,8 +1189,19 @@ export function reduceRequestWithCounter(
 
     // Unused-tool removal. Drop whole named tool definitions BEFORE minification,
     // so only the surviving catalogue is compacted. Lossy and operator-named.
-    if (Array.isArray(next.tools) && next.tools.length > 0 && Array.isArray(config.dropTools) && config.dropTools.length > 0) {
-      const drop = new Set(config.dropTools.filter((name): name is string => typeof name === "string"));
+    // Names given by keyed hash are resolved against this request's own catalogue.
+    const namesWithIds = (ids: readonly unknown[] | undefined): string[] => {
+      const wanted = new Set((ids ?? []).filter((id): id is string => typeof id === "string"));
+      if (wanted.size === 0 || config.toolIdOf === undefined || !Array.isArray(next.tools)) return [];
+      const idOf = config.toolIdOf;
+      return (next.tools as unknown[]).map(toolNameOf).filter((name): name is string => name !== undefined && wanted.has(idOf(name)));
+    };
+    const dropNames = [
+      ...(Array.isArray(config.dropTools) ? config.dropTools : []),
+      ...namesWithIds(Array.isArray(config.dropToolIds) ? config.dropToolIds : undefined),
+    ];
+    if (Array.isArray(next.tools) && next.tools.length > 0 && dropNames.length > 0) {
+      const drop = new Set(dropNames.filter((name): name is string => typeof name === "string"));
       if (drop.size > 0) {
         const nameOf = (tool: unknown): string | undefined => {
           if (!isPlainObject(tool)) return undefined;
@@ -1204,6 +1235,17 @@ export function reduceRequestWithCounter(
         descriptions: (toolOptions.descriptions as "keep" | "truncate" | "drop" | undefined) ?? "keep",
         ...(typeof toolOptions.maximumDescriptionTokens === "number"
           ? { maximumDescriptionTokens: toolOptions.maximumDescriptionTokens }
+          : {}),
+        // A trim that names its tools, by name or by keyed hash, touches only
+        // those. A list that matches nothing trims nothing: it never falls
+        // back to trimming every tool.
+        ...(Array.isArray(toolOptions.onlyTools) || Array.isArray(toolOptions.onlyToolIds)
+          ? {
+            descriptionTools: [...new Set([
+              ...(Array.isArray(toolOptions.onlyTools) ? toolOptions.onlyTools.filter((name): name is string => typeof name === "string") : []),
+              ...namesWithIds(Array.isArray(toolOptions.onlyToolIds) ? toolOptions.onlyToolIds : undefined),
+            ])],
+          }
           : {}),
       });
       const saved = minified.tokensBefore - minified.tokensAfter;

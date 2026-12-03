@@ -50,7 +50,7 @@ export {
   type MeshSavingsSummary,
   type MeshHandle,
 } from "./wrap.js";
-export { extractBlindFeatures, type BlindFeatures } from "./blind-features.js";
+export { blindToolId, extractBlindFeatures, type BlindFeatures, type BlindToolUse } from "./blind-features.js";
 export {
   policyToReductionConfig,
   leverToReductionConfig,
@@ -75,7 +75,12 @@ export {
 } from "./theo-policy.js";
 export {
   createTheoMemory,
+  observeToolUse,
   observeWorkload,
+  unusedTools,
+  UNUSED_TOOL_MINIMUM_REQUESTS,
+  type ObservedTool,
+  type ToolUseProfile,
   renderTheoReport,
   runTheoCycle,
   acceptProposal,

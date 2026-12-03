@@ -24,6 +24,15 @@ import type { TheoProof } from "./theo-agent.js";
 export type ProveCandidatesOptions = {
   /** Enforceable lossy lever ids to prove — typically Theo's ranked hypotheses. */
   levers: readonly string[];
+  /**
+   * The parameters each lever is to be proven with, by lever id (for a
+   * tool-description trim: the keyed hashes of the tools it may touch). A
+   * proof carries its lever's parameters, so what is published is what was
+   * measured.
+   */
+  params?: Readonly<Record<string, Record<string, unknown>>>;
+  /** Resolves a tool name to its keyed hash, for levers that name tools that way. */
+  toolIdOf?: (name: string) => string;
   /** A representative sample of the customer's real requests. */
   requests: readonly unknown[];
   /** Sends a request to the provider and returns the response. */
@@ -82,9 +91,13 @@ export async function proveCandidates(options: ProveCandidatesOptions): Promise<
     return { proofs: [], rejections: levers.map((lever) => ({ lever, reason: "no request sample to replay" })), calls: 0 };
   }
 
+  const paramsOf = (lever: string): Record<string, unknown> | undefined => options.params?.[lever];
   const candidates = levers.map((lever) => ({
     label: lever,
-    config: leverToReductionConfig({ lever, class: "lossy" }),
+    config: {
+      ...leverToReductionConfig({ lever, class: "lossy", ...(paramsOf(lever) !== undefined ? { params: paramsOf(lever)! } : {}) }),
+      ...(options.toolIdOf !== undefined ? { toolIdOf: options.toolIdOf } : {}),
+    },
   }));
 
   // Exploration budget: trim the sample so the paid provider calls stay within
@@ -138,6 +151,7 @@ export async function proveCandidates(options: ProveCandidatesOptions): Promise<
         qualityDeltaPercent: candidate.lower95QualityDelta * 100,
         grader: graderName,
         provenAt: options.now,
+        ...(paramsOf(candidate.label) !== undefined ? { params: paramsOf(candidate.label)! } : {}),
       });
     } else {
       rejections.push({ lever: candidate.label, reason: candidate.rejectionReason ?? "not approved by the gate" });

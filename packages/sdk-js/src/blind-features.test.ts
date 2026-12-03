@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractBlindFeatures } from "./blind-features.js";
+import { blindToolId, extractBlindFeatures } from "./blind-features.js";
 
 const KEY = "deployment-secret-key-never-leaves-the-enclave";
 
@@ -75,5 +75,53 @@ describe("blind feature extraction", () => {
 
   it("requires a key — it will not run blind-less", () => {
     expect(() => extractBlindFeatures(clinicalRequest(), { hmacKey: "" })).toThrow(/hmacKey/);
+  });
+
+  it("records each tool as a keyed hash with its size and whether the history calls it, never its name", () => {
+    const request = {
+      model: "claude-haiku-4-5",
+      tools: [
+        { name: "run_shell", description: "Run a command. Never force a push. ".repeat(20), input_schema: { type: "object", properties: { command: { type: "string", description: "The command." } } } },
+        { name: "schedule_wakeup", description: "Wake later.", input_schema: { type: "object" } },
+      ],
+      messages: [
+        { role: "user", content: "Fix the test." },
+        { role: "assistant", content: [{ type: "text", text: "Looking." }, { type: "tool_use", id: "t1", name: "run_shell", input: { command: "npm test" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "1 failing" }] },
+      ],
+    };
+    const features = extractBlindFeatures(request, { hmacKey: KEY });
+    expect(features.tools).toHaveLength(2);
+    const [shell, wake] = features.tools!;
+    expect(shell).toMatchObject({ id: blindToolId("run_shell", KEY), called: true });
+    expect(wake).toMatchObject({ id: blindToolId("schedule_wakeup", KEY), called: false });
+    expect(shell!.descriptionTokensApprox).toBeGreaterThan(wake!.descriptionTokensApprox);
+    expect(shell!.tokensApprox).toBeGreaterThan(shell!.descriptionTokensApprox);
+    const serialised = JSON.stringify(features);
+    expect(serialised).not.toContain("run_shell");
+    expect(serialised).not.toContain("schedule_wakeup");
+    expect(serialised).not.toContain("force a push");
+    // The same name under another deployment's key is a different id: not guessable without the key.
+    expect(blindToolId("run_shell", "another-key")).not.toBe(shell!.id);
+  });
+
+  it("reads calls in the OpenAI shapes too, and leaves the field out when no tools are sent", () => {
+    const chat = extractBlindFeatures({
+      model: "gpt-5",
+      tools: [{ type: "function", function: { name: "lookup", description: "Look something up." } }, { type: "function", function: { name: "refund", description: "Refund." } }],
+      messages: [
+        { role: "user", content: "Where is my order?" },
+        { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "lookup", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c1", content: "shipped" },
+      ],
+    }, { hmacKey: KEY });
+    expect(chat.tools!.map((tool) => tool.called)).toEqual([true, false]);
+    const responses = extractBlindFeatures({
+      model: "gpt-5",
+      tools: [{ type: "function", name: "lookup", description: "Look something up." }],
+      input: [{ role: "user", content: "Where is my order?" }, { type: "function_call", call_id: "c1", name: "lookup", arguments: "{}" }, { type: "function_call_output", call_id: "c1", output: "shipped" }],
+    }, { hmacKey: KEY });
+    expect(responses.tools).toEqual([expect.objectContaining({ id: blindToolId("lookup", KEY), called: true })]);
+    expect(extractBlindFeatures({ model: "gpt-5", messages: [{ role: "user", content: "Hello" }] }, { hmacKey: KEY }).tools).toBeUndefined();
   });
 });

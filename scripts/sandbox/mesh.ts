@@ -102,19 +102,30 @@ export const isVariantPath = (path: string): path is `mesh+${string}` => path.st
 
 /** Levers that do nothing without parameters. */
 const NEEDS_PARAMETERS = new Set(["output-cap", "unused-tool-removal"]);
-/** Levers whose parameter is a list, which a path name cannot carry. */
-const NEEDS_A_LIST = new Set(["unused-tool-removal"]);
 
-/** One lever as a path names it: its id, and any numeric parameters after `@` (`lever@name=24@other=3`). */
-export function leverSpec(written: string): { lever: string; params?: Record<string, number> } {
+/**
+ * One lever as a path names it: its id, and any parameters after `@`. A
+ * parameter is a number (`lever@maximumDescriptionTokens=100`) or a list of
+ * names joined by `:` (`lever@tools=Agent:Workflow`), since a comma already
+ * separates paths. A single name is written with a trailing `:`.
+ */
+export function leverSpec(written: string): { lever: string; params?: Record<string, number | string[]> } {
   const [lever = "", ...settings] = written.split("@");
   if (settings.length === 0) return { lever };
-  const params: Record<string, number> = {};
+  const params: Record<string, number | string[]> = {};
   for (const setting of settings) {
     const [name = "", value = ""] = setting.split("=");
-    const number = Number(value);
-    if (name === "" || value === "" || !Number.isFinite(number)) throw new Error(`${written}: a lever's parameter is written name=number, as in tool-schema-description-trim@maximumDescriptionTokens=100.`);
-    params[name] = number;
+    const problem = `${written}: a lever's parameter is written name=number or name=first:second, as in tool-schema-description-trim@maximumDescriptionTokens=100.`;
+    if (name === "" || value === "") throw new Error(problem);
+    if (value.includes(":")) {
+      const names = value.split(":").filter((item) => item !== "");
+      if (names.length === 0) throw new Error(problem);
+      params[name] = names;
+    } else {
+      const number = Number(value);
+      if (!Number.isFinite(number)) throw new Error(problem);
+      params[name] = number;
+    }
   }
   return { lever, params };
 }
@@ -127,8 +138,7 @@ export function variantLevers(path: string): string[] {
   for (const written of levers) {
     const { lever, params } = leverSpec(written);
     if (!knownLeverIds().includes(lever)) throw new Error(`MESH has no lever called ${lever}. Levers: ${knownLeverIds().join(", ")}.`);
-    if (NEEDS_A_LIST.has(lever)) throw new Error(`The lever ${lever} needs parameters a path name cannot carry (a list).`);
-    if (NEEDS_PARAMETERS.has(lever) && params === undefined) throw new Error(`The lever ${lever} needs parameters: write them after it as @name=number.`);
+    if (NEEDS_PARAMETERS.has(lever) && params === undefined) throw new Error(`The lever ${lever} needs parameters: write them after it as @name=number or @name=first:second.`);
     if (inDefault.has(lever)) throw new Error(`The lever ${lever} is already in the default policy: the mesh path has it.`);
   }
   return levers;

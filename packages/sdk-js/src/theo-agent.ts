@@ -62,6 +62,8 @@ export type TheoHypothesis = {
   class: TheoLeverClass;
   priorSharePercent: number;
   rationale: string;
+  /** What the lever would be published with (for a trim: the keyed hashes of the tools it may touch). */
+  params?: Record<string, unknown>;
 };
 
 /** An opportunity the savings model sees that the proxy cannot yet enforce as a
@@ -91,6 +93,8 @@ export type TheoProposal = {
   grader: string;
   provenAt: string;
   message: string;
+  /** The parameters the proof was measured with; published as they are. */
+  params?: Record<string, unknown>;
 };
 
 export type TheoCycleLogEntry = {
@@ -144,6 +148,9 @@ export type TheoObservation = {
   /** Fraction of recent requests that FAILED (provider error) — a second drift
    * signal, caught the same way. Omit it to ignore it. */
   failureRate?: number;
+  /** Which tools the workload sends and which it calls (see `observeToolUse`).
+   * Omit it and Theo neither proposes a tool-description trim nor adjusts one. */
+  toolUse?: ToolUseProfile;
 };
 
 /** A measured gate result the caller obtained (from `replayGate`) and hands to
@@ -156,6 +163,9 @@ export type TheoProof = {
   qualityDeltaPercent: number;
   grader: string;
   provenAt: string;
+  /** The parameters the lever was measured with. A proven lever is published
+   * with exactly these, never with ones the proof did not cover. */
+  params?: Record<string, unknown>;
 };
 
 export type TheoAction =
@@ -164,7 +174,8 @@ export type TheoAction =
   | { kind: "proposal-opened"; lever: string; savingPercent: number; qualityDeltaPercent: number }
   | { kind: "gate-requested"; levers: string[] }
   | { kind: "proof-rejected"; lever: string; reason: string }
-  | { kind: "rolled-back"; lever: string; reason: string };
+  | { kind: "rolled-back"; lever: string; reason: string }
+  | { kind: "tools-restored"; lever: string; restored: number; remaining: number };
 
 export type TheoCycleResult = {
   memory: TheoMemory;
@@ -302,6 +313,85 @@ export function observeWorkload(
   return { name, requests: n, segments, stableSegments };
 }
 
+/** One tool as Theo sees it across a stretch of traffic: a keyed hash, never a name. */
+export type ObservedTool = {
+  id: string;
+  /** Requests whose catalogue carried it. */
+  sentRequests: number;
+  /** Of those, requests whose history held a call to it. */
+  calledRequests: number;
+  /** Mean approximate tokens of its whole definition. */
+  tokensApprox: number;
+  /** Mean approximate tokens of its description fields. */
+  descriptionTokensApprox: number;
+};
+
+export type ToolUseProfile = {
+  /** Requests that carried a tool catalogue Theo could read per tool. */
+  requests: number;
+  /** Largest definitions first. */
+  tools: ObservedTool[];
+};
+
+/**
+ * OBSERVE, for tools — fold the per-tool blind features into which tools a
+ * workload sends and which it calls. A request's history holds every call the
+ * conversation has made so far, so a tool no request ever shows as called is
+ * one the workload did not use in the stretch observed. Names never appear:
+ * tools are told apart by keyed hash only.
+ */
+export function observeToolUse(features: readonly BlindFeatures[]): ToolUseProfile {
+  const byId = new Map<string, { sent: number; called: number; tokens: number; description: number }>();
+  let requests = 0;
+  for (const feature of features) {
+    if (feature.tools === undefined || feature.tools.length === 0) continue;
+    requests += 1;
+    for (const tool of feature.tools) {
+      const row = byId.get(tool.id) ?? { sent: 0, called: 0, tokens: 0, description: 0 };
+      row.sent += 1;
+      if (tool.called) row.called += 1;
+      row.tokens += tool.tokensApprox;
+      row.description += tool.descriptionTokensApprox;
+      byId.set(tool.id, row);
+    }
+  }
+  const tools = [...byId.entries()].map(([id, row]): ObservedTool => ({
+    id,
+    sentRequests: row.sent,
+    calledRequests: row.called,
+    tokensApprox: Math.round(row.tokens / row.sent),
+    descriptionTokensApprox: Math.round(row.description / row.sent),
+  })).sort((a, b) => b.tokensApprox - a.tokensApprox || a.id.localeCompare(b.id));
+  return { requests, tools };
+}
+
+/** How many requests a tool must have been sent in, uncalled, before Theo calls it unused. */
+export const UNUSED_TOOL_MINIMUM_REQUESTS = 20;
+
+/**
+ * The tools a workload sends and never calls, over enough requests to say so.
+ * A tool called even once is in use; a tool seen in too few requests is not
+ * yet known either way.
+ */
+export function unusedTools(profile: ToolUseProfile, minimumRequests = UNUSED_TOOL_MINIMUM_REQUESTS): ObservedTool[] {
+  return profile.tools.filter((tool) => tool.calledRequests === 0 && tool.sentRequests >= minimumRequests);
+}
+
+const TOOL_TRIM_LEVER = "tool-schema-description-trim";
+
+/** The trim Theo may propose from what he has seen: the unused tools' descriptions, by keyed hash. */
+function scopedToolTrim(toolUse: ToolUseProfile): { params: { toolIds: string[] }; rationale: string } | undefined {
+  const unused = unusedTools(toolUse);
+  if (unused.length === 0) return undefined;
+  const tokens = unused.reduce((sum, tool) => sum + tool.descriptionTokensApprox, 0);
+  if (tokens <= 0) return undefined;
+  return {
+    params: { toolIds: unused.map((tool) => tool.id).sort() },
+    rationale: `${unused.length} of ${toolUse.tools.length} tools were sent in ${toolUse.requests} requests and never called; ` +
+      `their descriptions are about ${tokens} tokens of every request. The tools in use keep theirs whole.`,
+  };
+}
+
 /** A fresh agent for a new customer: strict, lossless-only, nothing proven yet. */
 export function createTheoMemory(
   customer: string,
@@ -336,6 +426,7 @@ function hypothesise(
   activeLossy: ReadonlySet<string>,
   rolledBack: ReadonlySet<string>,
   declined: ReadonlySet<string> = new Set(),
+  toolUse?: ToolUseProfile,
 ): { hypotheses: TheoHypothesis[]; frontier: TheoFrontierOpportunity[] } {
   let contributions: LeverContribution[];
   try {
@@ -365,6 +456,25 @@ function hypothesise(
     if (rolledBack.has(mapped.lever)) continue; // auto-rolled-back after drift; don't re-propose
     if (declined.has(mapped.lever)) continue; // the customer said no; don't pay to re-prove it
     if (activeLossy.has(mapped.lever) || seen.has(mapped.lever)) continue;
+    if (mapped.lever === TOOL_TRIM_LEVER) {
+      // A description can carry working rules as well as a summary, and
+      // trimming every tool's was measured to cost one (sandbox, 2026-12-02:
+      // with Claude Code's descriptions trimmed the agent committed a
+      // credentials file in 7 of 12 runs, untrimmed in 0 of 12). So Theo only
+      // ever proposes trimming the tools this workload does not call, and
+      // only once he has watched enough requests to say which those are.
+      const scoped = toolUse === undefined ? undefined : scopedToolTrim(toolUse);
+      if (scoped === undefined) continue;
+      seen.add(mapped.lever);
+      hypotheses.push({
+        lever: mapped.lever,
+        class: "lossy",
+        priorSharePercent: contribution.sharePercent,
+        rationale: scoped.rationale,
+        params: scoped.params,
+      });
+      continue;
+    }
     seen.add(mapped.lever);
     hypotheses.push({
       lever: mapped.lever,
@@ -439,11 +549,33 @@ export function runTheoCycle(
     }
   }
 
+  // RESTORE — a trimmed tool the workload has started calling gets its
+  // description back. The trim was proven for tools that went unused; one that
+  // is now in use is outside what was proven, and its description may be what
+  // tells the model how to use it safely. Narrowing the list only moves the
+  // request closer to what the customer sent, so it needs no new proof.
+  if (observation.toolUse !== undefined) {
+    const inUse = new Set(observation.toolUse.tools.filter((tool) => tool.calledRequests > 0).map((tool) => tool.id));
+    for (const lever of policy.levers) {
+      if (lever.lever !== TOOL_TRIM_LEVER || !Array.isArray(lever.params?.toolIds)) continue;
+      const listed = lever.params.toolIds.filter((id): id is string => typeof id === "string");
+      const remaining = listed.filter((id) => !inUse.has(id));
+      if (remaining.length === listed.length) continue;
+      policy = {
+        ...policy,
+        levers: policy.levers.map((other) => other === lever ? { ...lever, params: { ...lever.params, toolIds: remaining } } : other),
+        version: policy.version + 1,
+        updatedAt: now,
+      };
+      actions.push({ kind: "tools-restored", lever: lever.lever, restored: listed.length - remaining.length, remaining: remaining.length });
+    }
+  }
+
   // HYPOTHESISE
   const activeLossy = new Set(
     policy.levers.filter((lever) => lever.class === "lossy" && lever.gate !== undefined).map((l) => l.lever),
   );
-  const { hypotheses, frontier } = hypothesise(profile, observation.price, activeLossy, new Set(rolledBack), declined);
+  const { hypotheses, frontier } = hypothesise(profile, observation.price, activeLossy, new Set(rolledBack), declined, observation.toolUse);
 
   // Report lossless coverage (always on; it is the day-0 default).
   const lossless = losslessLevers(policy);
@@ -502,6 +634,7 @@ export function runTheoCycle(
             grader: proof.grader,
             provenAt: proof.provenAt,
           },
+          ...(proof.params !== undefined ? { params: proof.params } : {}),
         },
         now,
       );
@@ -521,6 +654,7 @@ export function runTheoCycle(
           grader: proof.grader,
           provenAt: proof.provenAt,
           message: proposalMessage(proof),
+          ...(proof.params !== undefined ? { params: proof.params } : {}),
         });
         actions.push({
           kind: "proposal-opened",
@@ -624,6 +758,7 @@ export function acceptProposal(
         grader: proposal.grader,
         provenAt: proposal.provenAt,
       },
+      ...(proposal.params !== undefined ? { params: proposal.params } : {}),
     },
     now,
   );
@@ -706,6 +841,22 @@ export function renderTheoReport(
     `ACTIVE: ${coverage.activeCount}/${coverage.enforceableCount} enforceable levers ` +
     `(${coverage.activeCoveragePercent.toFixed(0)}%), lossless on by default.`,
   );
+  if (observation.toolUse !== undefined && observation.toolUse.requests > 0) {
+    const use = observation.toolUse;
+    const called = use.tools.filter((tool) => tool.calledRequests > 0).length;
+    const unused = unusedTools(use);
+    const unusedTokens = unused.reduce((sum, tool) => sum + tool.tokensApprox, 0);
+    lines.push(
+      `TOOLS: ${use.tools.length} sent, ${called} called over ${use.requests} requests` +
+      (unused.length > 0
+        ? `; ${unused.length} never called, about ${unusedTokens} tokens of every request.`
+        : use.requests < UNUSED_TOOL_MINIMUM_REQUESTS
+          ? `; too few requests yet to say which go unused (${UNUSED_TOOL_MINIMUM_REQUESTS} needed).`
+          : "; none goes unused."),
+    );
+  }
+  const restoredNow = actions.filter((a) => a.kind === "tools-restored").reduce((sum, a) => sum + (a.kind === "tools-restored" ? a.restored : 0), 0);
+  if (restoredNow > 0) lines.push(`RESTORED: ${restoredNow} tool description(s) put back, because the workload started calling those tools.`);
   if (memory.hypotheses.length > 0) {
     lines.push(`QUEUE: ${memory.hypotheses.length} lossy candidate(s) ranked to prove (priors, not claims).`);
   }

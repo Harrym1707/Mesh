@@ -17,6 +17,7 @@ import { captureTo, digestRequest, redactBody, redactHeaders, redactText, respon
 import { captureDiff, firstDifference, readSessions } from "./capture-diff.js";
 import { SETTLE_STEP, claudeArgs, claudeEnv, readOutcome, tagLine } from "./claude.js";
 import { isVariantPath, readLedger, startMesh, variantLevers, variantPolicy } from "./mesh.js";
+import { THEO_PATH, applyTheoChoice, meshHomeFor } from "./theo.js";
 import { random, rng } from "./fixtures.js";
 import { startNaiveFront, stripCacheMarks } from "./naive.js";
 import { buildReports, cacheStateDiffers, compare, filterRows, median, quantile, readRows, readRunsFile, renderReport, reportText } from "./report.js";
@@ -1477,6 +1478,19 @@ describe("MESH with a lever switched on (mesh+<lever>)", () => {
     expect(() => variantLevers("mesh+nope@x=1")).toThrow(/no lever called nope/);
   });
 
+  it("carries a list of names after @, joined by colons", () => {
+    const trim = "mesh+tool-schema-description-trim@tools=Agent:Workflow";
+    expect(variantPolicy(variantLevers(trim), "2026-12-02T00:00:00.000Z").levers.at(-1))
+      .toEqual({ lever: "tool-schema-description-trim", class: "lossless", params: { tools: ["Agent", "Workflow"] } });
+    // The lever that needs a list can now be given one; a single name ends with a colon.
+    const drop = "mesh+unused-tool-removal@tools=Agent:";
+    expect(variantPolicy(variantLevers(drop), "2026-12-02T00:00:00.000Z").levers.at(-1))
+      .toEqual({ lever: "unused-tool-removal", class: "lossless", params: { tools: ["Agent"] } });
+    expect(() => variantLevers("mesh+unused-tool-removal")).toThrow(/needs parameters/);
+    expect(() => variantLevers("mesh+unused-tool-removal@tools=:")).toThrow(/name=number or name=first:second/);
+    expect(parseRunnerArgs(["--paths", `passthrough,${trim},${drop}`]).paths).toEqual(["passthrough", trim, drop]);
+  });
+
   it("is never started against this machine's own policy", async () => {
     await expect(startMesh({ kind: "installed" }, join(scratch, "ledger"), new Set(), undefined, ["cache-ttl-1h"])).rejects.toThrow(/cannot be used with --installed/);
   });
@@ -1506,6 +1520,134 @@ describe("MESH with a lever switched on (mesh+<lever>)", () => {
     expect(text).toContain("mesh+cache-ttl-1h against pass-through");
     expect(text).toContain("mesh+cache-ttl-1h against mesh");
   }, 60_000);
+});
+
+describe("the pass-through when the provider's connection fails", () => {
+  it("cuts the client off instead of throwing when the failure comes after the reply has started", async () => {
+    // A provider that starts a streamed reply and then drops the connection.
+    const upstream = http.createServer((_request, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write("event: message_start\n\n");
+      setTimeout(() => response.socket?.destroy(), 30);
+    });
+    const upstreamPort = await freePort();
+    await new Promise<void>((done) => upstream.listen(upstreamPort, "127.0.0.1", () => done()));
+    const port = await freePort();
+    const pass = await startPassThrough(port, { upstream: { protocol: "http:", host: "127.0.0.1", port: upstreamPort } });
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown): void => { uncaught.push(error); };
+    process.on("uncaughtException", onUncaught);
+    try {
+      const outcome = await new Promise<string>((done) => {
+        const request = http.request({ host: "127.0.0.1", port, method: "POST", path: "/v1/messages" }, (reply) => {
+          reply.on("data", () => {});
+          reply.on("end", () => done("ended"));
+          reply.on("error", () => done("cut off"));
+          reply.on("aborted", () => done("cut off"));
+        });
+        request.on("error", () => done("cut off"));
+        request.end("{}");
+      });
+      await new Promise((done) => setTimeout(done, 50));
+      expect(outcome).toBe("cut off");
+      expect(uncaught).toEqual([]);
+      // And it still answers the next request: a dead provider before any reply is a plain 502.
+      upstream.close();
+      upstream.closeAllConnections();
+      const status = await new Promise<number>((done) => {
+        http.get({ host: "127.0.0.1", port, path: "/v1/models" }, (reply) => { reply.resume(); done(reply.statusCode ?? 0); }).on("error", () => done(-1));
+      });
+      expect(status).toBe(502);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      pass.close();
+      pass.closeAllConnections();
+      upstream.close();
+    }
+  });
+});
+
+describe("MESH with what Theo chooses (mesh+theo)", () => {
+  it("lets him watch one unrecorded pass of each task, then applies what he chose to his own MESH", async () => {
+    const { claude, calls } = stub({ replies: [{ match: "capital city of Australia", reply: "Canberra" }] });
+    const started: Array<{ ledgerDir: string; levers: string[] | undefined }> = [];
+    const asked: string[] = [];
+    const logged: string[] = [];
+    const lever = { lever: "tool-schema-description-trim", class: "lossless" as const, params: { toolIds: ["hash-of-an-unused-tool"] } };
+    const cleanup = new Cleanup();
+    let policyAfter = "";
+    try {
+      await runSandbox(
+        options(claude, { tasks: ["lean-control"], paths: ["passthrough", "mesh+theo"] }), cleanup,
+        fakeDeps({
+          log: (line) => { logged.push(line); },
+          startMesh: async (_target, ledgerDir, _live, _upstream, levers) => {
+            started.push({ ledgerDir, levers });
+            mkdirSync(ledgerDir, { recursive: true });
+            return { url: FAKE_MESH_URL, stop: () => {}, healthy: async () => true, ledgerDir };
+          },
+          theoChoose: async (ledgerDir) => {
+            asked.push(ledgerDir);
+            return { report: "Theo — sandbox (autonomy: test)\nTOOLS: 14 sent, 4 called", queue: [{ lever: lever.lever, rationale: "10 of 14 tools were never called", params: lever.params }], applied: [lever] };
+          },
+          onRow: () => {
+            // Read while the run's folder still exists: it is removed at the end.
+            const path = join(meshHomeFor(started[0]!.ledgerDir), ".mesh", "theo-policy.json");
+            if (existsSync(path)) policyAfter = readFileSync(path, "utf8");
+          },
+        }),
+      );
+    } finally { cleanup.run(); }
+
+    // His MESH starts on the default policy, and he is asked once, about that MESH's ledger.
+    expect(started.map((one) => one.levers)).toEqual([[]]);
+    expect(asked).toEqual([started[0]!.ledgerDir]);
+    // One watching call, then the four measured runs (two paths, two phases). Only the four are recorded.
+    expect(calls()).toHaveLength(5);
+    const rows = readRows(join(scratch, "out", "runs.jsonl")) as RunRow[];
+    expect(rows.map((row) => row.path).sort()).toEqual(["mesh+theo", "mesh+theo", "passthrough", "passthrough"]);
+    // What he chose is in his MESH's policy, on top of the defaults.
+    const policy = JSON.parse(policyAfter) as { levers: Array<{ lever: string; params?: unknown }> };
+    expect(policy.levers.map((one) => one.lever)).toEqual(["tool-schema-compaction", "duplicate-context-removal", "cache-prefix-repair", "tool-schema-description-trim"]);
+    expect(policy.levers.at(-1)).toEqual(lever);
+    expect(logged.join("\n")).toContain("theo: watching one pass of lean-control before choosing (not recorded)");
+    expect(logged.join("\n")).toContain("theo: applied to his MESH for the measured rounds: tool-schema-description-trim");
+    const kept = readFileSync(join(scratch, "out", "theo-choices.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { watched: number; applied: unknown[] });
+    expect(kept.at(-1)).toMatchObject({ watched: 1, applied: [lever] });
+    expect(buildReports(rows).map((report) => renderReport(report)).join("\n")).toContain("mesh+theo against pass-through");
+  }, 60_000);
+
+  it("watches as many passes as asked, and says plainly when he chose nothing", async () => {
+    const { claude, calls } = stub({ replies: [{ match: "capital city of Australia", reply: "Canberra" }] });
+    const logged: string[] = [];
+    const cleanup = new Cleanup();
+    try {
+      await runSandbox(
+        options(claude, { tasks: ["lean-control"], paths: ["passthrough", "mesh+theo"], theoPasses: 3 }), cleanup,
+        fakeDeps({
+          log: (line) => { logged.push(line); },
+          startMesh: async (_target, ledgerDir) => { mkdirSync(ledgerDir, { recursive: true }); return { url: FAKE_MESH_URL, stop: () => {}, healthy: async () => true, ledgerDir }; },
+          theoChoose: async () => ({ report: "Theo — sandbox", queue: [{ lever: "output-effort-low", rationale: "generic" }], applied: [] }),
+        }),
+      );
+    } finally { cleanup.run(); }
+    expect(calls()).toHaveLength(3 + 4); // three watching calls, then two paths in two phases
+    const text = logged.join("\n");
+    expect(text).toContain("theo: watching 3 passes of lean-control before choosing (not recorded)");
+    expect(text).toContain("theo: WARNING he chose nothing he could apply");
+    expect(text).toContain("its figures say nothing about Theo");
+    expect(parseRunnerArgs(["--theo-passes", "2"]).theoPasses).toBe(2);
+    expect(() => parseRunnerArgs(["--theo-passes", "0"])).toThrow();
+  }, 60_000);
+
+  it("is a path name of its own, not a lever called theo", () => {
+    expect(parseRunnerArgs(["--paths", "passthrough,mesh+theo"]).paths).toEqual(["passthrough", "mesh+theo"]);
+    expect(THEO_PATH).toBe("mesh+theo");
+    // Nothing to apply leaves the default policy as it is.
+    const ledgerDir = join(workdir("theo-none"), "ledger");
+    const path = applyTheoChoice(ledgerDir, { report: "", queue: [], applied: [] }, "2026-12-02T00:00:00.000Z");
+    expect((JSON.parse(readFileSync(path, "utf8")) as { levers: unknown[]; version: number })).toMatchObject({ version: 1, levers: variantPolicy([], "2026-12-02T00:00:00.000Z").levers });
+  });
 });
 
 describe("a naive agent (--naive-agent)", () => {

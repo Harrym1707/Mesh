@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { blindToolId } from "./blind-features.js";
 import { startMeshProxy, type MeshProxy } from "./proxy.js";
 import type { MeshTokenReductionConfig } from "./reduce-request.js";
 
@@ -238,3 +239,49 @@ describe("proxy — a proven lossy lever carries its gate verdict into the ledge
     expect(lever?.gateVerdict).toBeUndefined();
   });
 });
+
+describe("proxy — a policy that names tools by keyed hash", () => {
+  let proxy: MeshProxy | undefined;
+  let upstream: { server: Server; url: string } | undefined;
+  afterEach(async () => { await proxy?.close(); upstream?.server.close(); });
+
+  it("trims only the tools whose hash the policy lists, and writes the same hashes to the blind features", async () => {
+    const seen: AnyObject[] = [];
+    upstream = await stubUpstream(seen);
+    const ledgerDir = mkdtempSync(join(tmpdir(), "mesh-toolids-"));
+    const key = "deployment-key-for-this-test";
+    const long = (text: string): string => text.repeat(20);
+    const sent = [
+      { name: "run_shell", description: long("Run a command. Never force a push to main. "), input_schema: { type: "object" } },
+      { name: "schedule_wakeup", description: long("Wake the agent later to check on something. "), input_schema: { type: "object" } },
+    ];
+    const target = sent[1]!;
+    proxy = await startMeshProxy({
+      ledgerDirectory: ledgerDir,
+      anthropicUpstream: upstream.url,
+      openaiUpstream: upstream.url,
+      blindFeaturesKey: key,
+      tokenReduction: () => ({ toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 4, onlyToolIds: [blindToolId(target.name, key)] } }),
+    });
+    const response = await fetch(`${proxy.url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": "caller-key", "x-mesh-application": "app-toolids" },
+      body: JSON.stringify({ ...(toolHeavyRequest() as AnyObject), tools: sent }),
+    });
+    await response.arrayBuffer();
+    await waitFor(() => existsSync(join(ledgerDir, "app-toolids-anthropic.features.jsonl")));
+
+    const forwarded = (seen.at(-1) as { tools: Array<{ name: string; description: string }> }).tools;
+    expect(forwarded).toHaveLength(sent.length);
+    for (const tool of forwarded) {
+      const original = sent.find((candidate) => candidate.name === tool.name)!;
+      if (tool.name === target.name) expect(tool.description.length).toBeLessThan(original.description.length);
+      else expect(tool.description).toBe(original.description);
+    }
+    // What Theo observes names the same tool by the same hash, and holds no name.
+    const record = readFileSync(join(ledgerDir, "app-toolids-anthropic.features.jsonl"), "utf8").trim().split("\n").at(-1)!;
+    expect(record).toContain(blindToolId(target.name, key));
+    expect(record).not.toContain(target.name);
+  });
+});
+
