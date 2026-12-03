@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { WORKLOAD_ARCHETYPES } from "../../core/dist/src/savings-model.js";
 import type { TokenPrice } from "../../core/dist/src/cost.js";
 import { blindToolId, extractBlindFeatures } from "./blind-features.js";
-import { policyToReductionConfig } from "./theo-policy.js";
+import { policyGateVerdicts, policyToReductionConfig } from "./theo-policy.js";
 import {
   DRIFT_WINDOW_EVENTS,
   acceptProposal,
@@ -181,6 +181,111 @@ describe("Theo agent — the tool-description trim follows what the workload use
     // Nothing changes while the listed tools stay unused.
     const quiet = runTheoCycle(next.memory, { observation: { ...OBS, toolUse: nowUsed } }, "2026-11-09T03:00:00.000Z");
     expect(quiet.memory.policy.version).toBe(next.memory.policy.version);
+  });
+});
+
+describe("Theo agent — proving on live traffic when nothing can be replayed", () => {
+  const LEVER = "tool-schema-description-trim";
+  const WATCHED = { ...OBS, toolUse: TOOL_USE, retryRate: 0.02, failureRate: 0.01 };
+  const offered = (autonomy: "observe" | "recommend" | "test" | "optimise" = "recommend") =>
+    runTheoCycle(createTheoMemory("acme", autonomy, AT), { observation: WATCHED, offerTrials: true }, LATER);
+  const started = (): TheoMemory => {
+    const decision = acceptProposal(offered().memory, LEVER, { retryRate: 0.02, failureRate: 0.01 }, LATER);
+    if (!decision.ok) throw new Error(decision.reason);
+    return decision.memory;
+  };
+  const during = (memory: TheoMemory, trial: { requests: number; retryRate: number; failureRate: number; savingPercent?: number }) =>
+    runTheoCycle(memory, { observation: { ...WATCHED, trials: { [LEVER]: trial } }, offerTrials: true }, "2026-11-09T05:00:00.000Z");
+  const trimOf = (memory: TheoMemory) => memory.policy.levers.find((lever) => lever.lever === LEVER);
+
+  it("offers a trial of the scoped trim and starts nothing himself, at any autonomy level", () => {
+    for (const autonomy of ["recommend", "test", "optimise"] as const) {
+      const { memory, actions, report } = offered(autonomy);
+      expect(memory.proposals).toHaveLength(1);
+      expect(memory.proposals[0]).toMatchObject({ lever: LEVER, grader: "live-trial", savingPercent: 0, trial: { minimumRequests: 50 }, params: { toolIds: ["id-schedule", "id-subagent"] } });
+      expect(memory.proposals[0]!.message).toContain("I cannot prove this by replay without a provider key");
+      expect(actions).toContainEqual({ kind: "trial-proposed", lever: LEVER, minimumRequests: 50 });
+      expect(report).toContain("TRIAL OFFERED: 1 lever(s) I can only prove on live traffic");
+      // Nothing is enforced until the customer says yes.
+      expect(trimOf(memory)).toBeUndefined();
+      expect(policyToReductionConfig(memory.policy).toolSchemas).toBe(true);
+    }
+    expect(offered("observe").memory.proposals).toEqual([]);
+    // Where replay is possible no trial is offered, and a generic lossy lever is never offered one.
+    const replayable = runTheoCycle(createTheoMemory("acme", "recommend", AT), { observation: WATCHED }, LATER);
+    expect(replayable.memory.proposals).toEqual([]);
+    expect(offered().memory.proposals.map((proposal) => proposal.lever)).toEqual([LEVER]);
+  });
+
+  it("accepting starts the trial: the trim is enforced, marked as on trial, and nothing it saves can bill", () => {
+    const memory = started();
+    expect(trimOf(memory)).toEqual({
+      lever: LEVER, class: "lossy", params: { toolIds: ["id-schedule", "id-subagent"] },
+      trial: { startedAt: LATER, minimumRequests: 50, baseline: { retryRate: 0.02, failureRate: 0.01 } },
+    });
+    expect(policyToReductionConfig(memory.policy).toolSchemas).toEqual({ descriptions: "truncate", onlyToolIds: ["id-schedule", "id-subagent"] });
+    expect(policyGateVerdicts(memory.policy)).toEqual({});
+    expect(memory.proposals).toEqual([]);
+    // While it runs he neither re-proposes it nor judges it early.
+    const early = during(memory, { requests: 20, retryRate: 0.5, failureRate: 0.5, savingPercent: 9 });
+    expect(trimOf(early.memory)?.trial).toBeDefined();
+    expect(early.memory.proposals).toEqual([]);
+    expect(early.report).toContain(`ON TRIAL: ${LEVER}, 20 of 50 requests watched.`);
+  });
+
+  it("keeps the lever when retries and failures did not rise and a saving shows, and still does not bill it", () => {
+    const { memory, actions, report } = during(started(), { requests: 64, retryRate: 0.03, failureRate: 0.01, savingPercent: 11.4 });
+    const lever = trimOf(memory)!;
+    expect(lever.trial).toBeUndefined();
+    expect(lever.gate).toEqual({ savingPercent: 11.4, qualityDeltaPercent: 0, grader: "live-trial", provenAt: "2026-11-09T05:00:00.000Z" });
+    expect(lever.params).toEqual({ toolIds: ["id-schedule", "id-subagent"] });
+    expect(policyToReductionConfig(memory.policy).toolSchemas).toEqual({ descriptions: "truncate", onlyToolIds: ["id-schedule", "id-subagent"] });
+    expect(policyGateVerdicts(memory.policy)).toEqual({}); // enforced, never billed
+    expect(actions).toContainEqual({ kind: "trial-passed", lever: LEVER, requests: 64, savingPercent: 11.4 });
+    expect(report).toContain(`TRIAL PASSED: ${LEVER} kept after 64 requests, about 11.4% saved`);
+    // From here it is watched for drift like any proven lever, and rolled back if drift appears.
+    expect(memory.driftBaselines[LEVER]).toMatchObject({ retryRate: 0.03, failureRate: 0.01 });
+    const later = runTheoCycle(memory, { observation: { ...WATCHED, retryRate: 0.2 } }, "2026-11-09T09:00:00.000Z");
+    expect(trimOf(later.memory)).toBeUndefined();
+    expect(later.actions.some((action) => action.kind === "rolled-back")).toBe(true);
+  });
+
+  it("takes the lever out when retries or failures rose, and does not offer it again", () => {
+    for (const trial of [{ requests: 50, retryRate: 0.09, failureRate: 0.01, savingPercent: 12 }, { requests: 50, retryRate: 0.02, failureRate: 0.08, savingPercent: 12 }]) {
+      const { memory, actions, report } = during(started(), trial);
+      expect(trimOf(memory)).toBeUndefined();
+      expect(policyToReductionConfig(memory.policy).toolSchemas).toBe(true);
+      expect(actions.find((action) => action.kind === "trial-failed")).toMatchObject({ lever: LEVER, requests: 50 });
+      expect(report).toContain(`TRIAL ENDED: ${LEVER} taken out after 50 requests`);
+      expect(memory.rolledBack).toContain(LEVER);
+      expect(memory.proposals).toEqual([]);
+    }
+  });
+
+  it("takes the lever out when the trial showed no saving, without holding that against it", () => {
+    const { memory, actions } = during(started(), { requests: 80, retryRate: 0.02, failureRate: 0.01 });
+    expect(trimOf(memory)).toBeUndefined();
+    expect(actions.find((action) => action.kind === "trial-failed")).toMatchObject({ reason: "no saving was recorded during the trial" });
+    expect(memory.rolledBack).not.toContain(LEVER);
+  });
+
+  it("restores a tool that gets called during the trial and carries on with the rest", () => {
+    const nowUsed: ToolUseProfile = { requests: 70, tools: TOOL_USE.tools.map((tool) => (tool.id === "id-subagent" ? { ...tool, calledRequests: 2 } : tool)) };
+    const next = runTheoCycle(started(), { observation: { ...WATCHED, toolUse: nowUsed, trials: { [LEVER]: { requests: 30, retryRate: 0.02, failureRate: 0.01, savingPercent: 6 } } }, offerTrials: true }, "2026-11-09T05:00:00.000Z");
+    expect(trimOf(next.memory)).toMatchObject({ params: { toolIds: ["id-schedule"] }, trial: { minimumRequests: 50 } });
+    // If every listed tool comes back into use there is nothing left to try.
+    const allUsed: ToolUseProfile = { requests: 90, tools: TOOL_USE.tools.map((tool) => ({ ...tool, calledRequests: Math.max(1, tool.calledRequests) })) };
+    const ended = runTheoCycle(next.memory, { observation: { ...WATCHED, toolUse: allUsed }, offerTrials: true }, "2026-11-09T06:00:00.000Z");
+    expect(trimOf(ended.memory)).toBeUndefined();
+    expect(ended.actions.find((action) => action.kind === "trial-failed")).toMatchObject({ reason: "every listed tool is in use again" });
+  });
+
+  it("a proof from the replay gate replaces an open trial offer", () => {
+    const params = { toolIds: ["id-schedule", "id-subagent"] };
+    const proven = runTheoCycle(offered().memory, { observation: WATCHED, proofs: [proof({ params })], offerTrials: true }, "2026-11-09T05:00:00.000Z");
+    expect(proven.memory.proposals).toHaveLength(1);
+    expect(proven.memory.proposals[0]!.trial).toBeUndefined();
+    expect(proven.memory.proposals[0]!.savingPercent).toBe(30);
   });
 });
 

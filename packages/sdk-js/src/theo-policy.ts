@@ -29,6 +29,45 @@ export type TheoGateProof = {
   provenAt: string;
 };
 
+/**
+ * A lossy lever running on live traffic to be proven there, because it cannot
+ * be proven by replay: the replay gate needs a provider key, and a user on a
+ * subscription login has none (nor does a user who never gave Theo one).
+ *
+ * A trial is never something Theo starts by himself. He proposes it, the
+ * customer agrees, and it runs for a stated number of requests. It is then
+ * kept only if the two behavioural signals (retries, provider failures) did
+ * not rise against what they were when it began and a saving was measured;
+ * otherwise it is taken out. While it runs nothing it saves is billed.
+ */
+export type TheoTrial = {
+  /** When the customer agreed to it. */
+  startedAt: string;
+  /** Requests the trial must cover before it is judged. */
+  minimumRequests: number;
+  /** The retry and failure rates measured just before it began. */
+  baseline: { retryRate: number; failureRate: number };
+};
+
+/** The grader name on a proof that came from a live trial, not from the replay gate. */
+export const LIVE_TRIAL_GRADER = "live-trial";
+
+/**
+ * The only levers that may run on trial, and only in the form named here: the
+ * tool-description trim limited to tools listed by keyed hash, which Theo
+ * lists only when he has seen them sent and never called. It leaves every tool
+ * callable and every description in use whole, and a listed tool that gets
+ * called is taken off the list. No other lossy lever is safe to try unproven.
+ */
+export function leverMayRunOnTrial(lever: TheoLever): boolean {
+  return lever.lever === "tool-schema-description-trim" && Array.isArray(lever.params?.toolIds);
+}
+
+/** Whether this lever is running on a live trial right now (agreed, not yet judged). */
+export function leverOnTrial(lever: TheoLever): boolean {
+  return lever.class === "lossy" && lever.gate === undefined && lever.trial !== undefined && leverMayRunOnTrial(lever);
+}
+
 export type TheoLever = {
   /** The reducer lever id (e.g. "tool-schema-compaction", "cache-ttl-5m", "output-effort-low"). */
   lever: string;
@@ -37,6 +76,8 @@ export type TheoLever = {
   gate?: TheoGateProof;
   /** Lever-specific params (e.g. { maximumTokens: 600 }, { maximumDescriptionTokens: 40 }). */
   params?: Record<string, unknown>;
+  /** Present while the lever runs on a live trial the customer agreed to (see TheoTrial). */
+  trial?: TheoTrial;
 };
 
 export type TheoPolicy = {
@@ -166,7 +207,9 @@ function applyLever(config: MeshTokenReductionConfig, lever: TheoLever): void {
 export function policyToReductionConfig(policy: TheoPolicy): MeshTokenReductionConfig {
   const config: MeshTokenReductionConfig = {};
   for (const lever of policy.levers) {
-    if (lever.class === "lossy" && !proofClearsCeiling(lever, policy.qualityCeilingPercent)) continue;
+    // A lossy lever is enforced with a proof inside the ceiling, or while it
+    // runs on a live trial the customer agreed to. Nothing else.
+    if (lever.class === "lossy" && !proofClearsCeiling(lever, policy.qualityCeilingPercent) && !leverOnTrial(lever)) continue;
     applyLever(config, lever);
   }
   return config;
@@ -189,6 +232,10 @@ export function policyGateVerdicts(policy: TheoPolicy): Record<string, PolicyGat
   for (const lever of policy.levers) {
     if (lever.class !== "lossy" || lever.gate === undefined) continue;
     if (!proofClearsCeiling(lever, policy.qualityCeilingPercent)) continue;
+    // A lever kept after a live trial is enforced, but it was not proven by
+    // replay, and the ledger bills a lossy lever only on a replay-gate
+    // verdict. So it gets none: what it saves is recorded and never billed.
+    if (lever.gate.grader === LIVE_TRIAL_GRADER) continue;
     verdicts[lever.lever] = {
       ref: `theo-gate:${lever.lever}:${lever.gate.grader}@${lever.gate.provenAt}`,
       verdict: "approved",
@@ -401,6 +448,7 @@ export function withheldLevers(policy: TheoPolicy): WithheldLever[] {
   const out: WithheldLever[] = [];
   for (const lever of policy.levers) {
     if (lever.class !== "lossy") continue;
+    if (leverOnTrial(lever)) continue; // enforced, on a trial the customer agreed to
     if (lever.gate === undefined) {
       out.push({ lever: lever.lever, reason: "no gate proof yet — queued for the live gate" });
     } else if (!proofClearsCeiling(lever, policy.qualityCeilingPercent)) {
@@ -420,7 +468,7 @@ export function withheldLevers(policy: TheoPolicy): WithheldLever[] {
  * bumps and updatedAt is set by the caller's clock (passed in, so this stays pure).
  */
 export function publishLever(policy: TheoPolicy, lever: TheoLever, at: string): TheoPolicy {
-  if (lever.class === "lossy" && lever.gate === undefined) {
+  if (lever.class === "lossy" && lever.gate === undefined && !leverOnTrial(lever)) {
     throw new Error(`Refusing to publish lossy lever '${lever.lever}' without a gate proof.`);
   }
   const levers = policy.levers.filter((existing) => existing.lever !== lever.lever);
