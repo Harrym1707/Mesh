@@ -83,8 +83,9 @@ export function claudeArgs(call: StepCall): string[] {
  * and real-bill's tool-search setting); a step's own choices then apply to
  * every path alike, so they never differ between the paths being compared.
  */
-export function claudeEnv(step: Step, pathEnv: Record<string, string>, pinReminderOff = false): Record<string, string> {
-  const extra: Record<string, string> = { ...pathEnv };
+export function claudeEnv(step: Step, pathEnv: Record<string, string>, pinReminderOff = false, workdir?: string): Record<string, string> {
+  const own = Object.fromEntries(Object.entries(step.env ?? {}).map(([key, value]) => [key, workdir === undefined ? value : value.replaceAll("{workdir}", workdir)]));
+  const extra: Record<string, string> = { ...own, ...pathEnv };
   // Claude Code 2.1.330 puts a "<total_tokens>N tokens left</total_tokens>"
   // reminder near the top of the first message when talking to Anthropic
   // directly and leaves it out behind a proxy. Which of the two a session does
@@ -175,7 +176,7 @@ export function runStep(
     const { command, args } = claudeCommand(claude, claudeArgs(call));
     const child = spawn(command, args, {
       cwd: call.workdir,
-      env: claudeEnv(call.step, pathEnv, pinReminderOff),
+      env: claudeEnv(call.step, pathEnv, pinReminderOff, call.workdir),
       stdio: ["pipe", "pipe", "pipe"],
       detached: true, // its own process group: killable with its children, and only them
     });

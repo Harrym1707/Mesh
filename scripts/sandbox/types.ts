@@ -51,6 +51,12 @@ export type Step = {
   toolSearch?: "inherit" | "off";
   /** Default ten minutes. */
   timeoutMs?: number;
+  /**
+   * Extra environment for the agent, the same on every path. `{workdir}` in a
+   * value becomes the run's working directory. A path's own settings (the
+   * proxy address) always win over these.
+   */
+  env?: Record<string, string>;
 };
 
 export type GradeContext = {
