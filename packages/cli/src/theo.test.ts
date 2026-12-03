@@ -6,7 +6,7 @@ import { createTheoMemory, type TheoMemory } from "../../sdk-js/src/theo-agent.j
 import { defaultTheoMemoryPath, loadTheoMemory, saveTheoMemory } from "../../sdk-js/src/theo-agent-store.js";
 import type { TheoPolicyBundle } from "../../sdk-js/src/theo-policy.js";
 import { blindToolId, extractBlindFeatures } from "../../sdk-js/src/blind-features.js";
-import { parseDuration, readBlindKey, readGateKey, resolveQualityCeiling, routeScopeProblem, runTheoDecision, runTheoOnce, theoWatch, type TheoRunOptions } from "./theo.js";
+import { parseDuration, readBlindKey, readGateKey, resolveQualityCeiling, routeScopeProblem, runTheoDecision, runTheoOnce, theoWatch, trialEvidence, type TheoRunOptions } from "./theo.js";
 
 describe("mesh theo — interval parsing", () => {
   it("parses units and a bare seconds number", () => {
@@ -275,6 +275,47 @@ describe("mesh theo — a cycle over traffic that carries tools", () => {
       expect(saved).not.toContain(name);
       expect(output).not.toContain(name);
     }
+
+    // No capture was given, so nothing can be replayed: he offers a live trial and starts nothing.
+    const offer = result!.memory.proposals.find((proposal) => proposal.lever === "tool-schema-description-trim");
+    expect(offer?.trial).toEqual({ minimumRequests: 50 });
+    expect(output).toContain("TRIAL OFFERED: 1 lever(s) I can only prove on live traffic");
+    expect(output).toContain("mesh theo --accept tool-schema-description-trim");
+    expect(result!.memory.policy.levers.some((lever) => lever.lever === "tool-schema-description-trim")).toBe(false);
+
+    // The customer says yes: the trim goes into the proxy's policy, marked as on trial, with no proof.
+    const policyPath = join(root, ".mesh", "theo-policy.json");
+    runTheoDecision({ ledgerDir, customer: "local", maxSamples: 20, apply: false, accept: "tool-schema-description-trim", policyPath });
+    const written = JSON.parse(readFileSync(policyPath, "utf8")) as TheoPolicyBundle;
+    const onTrial = written.default.levers.find((lever) => lever.lever === "tool-schema-description-trim")!;
+    expect(onTrial.gate).toBeUndefined();
+    expect(onTrial.trial).toMatchObject({ minimumRequests: 50, baseline: { retryRate: 0, failureRate: 0 } });
+    expect(onTrial.params).toEqual(trim!.params);
+    expect(printed.join("\n")).toContain("is on trial for new conversations");
+  });
+
+  it("reads a trial's evidence from the ledger: only requests since it began on which the lever acted", () => {
+    const lever = "tool-schema-description-trim";
+    const policy = {
+      schemaVersion: 1 as const, user: "local", version: 2, qualityCeilingPercent: 2, updatedAt: "2026-12-03T10:00:00.000Z",
+      levers: [{ lever, class: "lossy" as const, params: { toolIds: ["a1"] }, trial: { startedAt: "2026-12-03T10:00:00.000Z", minimumRequests: 50, baseline: { retryRate: 0, failureRate: 0 } } }],
+    };
+    const event = (timestamp: string, over: Record<string, unknown> = {}): never => ({
+      schemaVersion: 1, requestId: timestamp, applicationId: "proxy", invoicePeriod: "2026-12", timestamp, provider: "anthropic", model: "claude-haiku-4-5",
+      executionMode: "standard", pricingStatus: "priced", status: "succeeded", actualUsd: 0.009, levers: [{ leverId: lever, kind: "lossy", savedUsd: 0.001 }], ...over,
+    }) as never;
+    const evidence = trialEvidence(policy, [
+      event("2026-12-03T09:59:00.000Z"),                                   // before the trial: not counted
+      event("2026-12-03T10:01:00.000Z"),
+      event("2026-12-03T10:02:00.000Z", { levers: [] }),                    // an older conversation, still on its old policy
+      event("2026-12-03T10:03:00.000Z", { status: "failed" }),
+      event("2026-12-03T10:04:00.000Z", { duplicateOfRequestId: "2026-12-03T10:01:00.000Z" }),
+      event("2026-12-03T10:05:00.000Z"),
+    ]);
+    expect(evidence[lever]).toMatchObject({ requests: 4, retryRate: 0.25, failureRate: 0.25 });
+    expect(evidence[lever]!.savingPercent).toBeCloseTo(10, 5); // 0.004 saved of 0.040 it would have cost
+    // A lever that is not on trial has no evidence gathered.
+    expect(trialEvidence({ ...policy, levers: [{ lever, class: "lossy" as const, params: { toolIds: ["a1"] } }] }, [])).toEqual({});
   });
 });
 
