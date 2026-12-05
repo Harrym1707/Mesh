@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  LIVE_TRIAL_GRADER,
   defaultPolicy,
+  leverMayRunOnTrial,
+  leverOnTrial,
   policyToReductionConfig,
   withheldLevers,
   publishLever,
@@ -25,6 +28,38 @@ import {
 const AT = "2026-10-29T00:00:00.000Z";
 
 describe("Theo policy", () => {
+  it("only the scoped tool trim may run on a live trial; nothing else is enforced unproven", () => {
+    const trial = { startedAt: AT, minimumRequests: 50, baseline: { retryRate: 0, failureRate: 0 } };
+    const scoped: TheoLever = { lever: "tool-schema-description-trim", class: "lossy", params: { toolIds: ["a1"] }, trial };
+    expect(leverMayRunOnTrial(scoped)).toBe(true);
+    expect(leverOnTrial(scoped)).toBe(true);
+    const onTrial = publishLever(defaultPolicy("u1", AT), scoped, AT);
+    expect(policyToReductionConfig(onTrial).toolSchemas).toEqual({ descriptions: "truncate", onlyToolIds: ["a1"] });
+    expect(policyGateVerdicts(onTrial)).toEqual({});
+    expect(withheldLevers(onTrial)).toEqual([]);
+
+    // The same marker on anything else changes nothing: withheld, and refused at publish.
+    const everyTool: TheoLever = { lever: "tool-schema-description-trim", class: "lossy", trial };
+    const effort: TheoLever = { lever: "output-effort-low", class: "lossy", trial };
+    for (const lever of [everyTool, effort]) {
+      expect(leverOnTrial(lever)).toBe(false);
+      expect(() => publishLever(defaultPolicy("u1", AT), lever, AT)).toThrow(/without a gate proof/);
+      const edited = { ...defaultPolicy("u1", AT), levers: [...defaultPolicy("u1", AT).levers, lever] };
+      expect(policyToReductionConfig(edited).toolSchemas).toBe(true);
+      expect(policyToReductionConfig(edited).outputEffort).toBeUndefined();
+      expect(withheldLevers(edited).map((withheld) => withheld.lever)).toEqual([lever.lever]);
+    }
+
+    // Kept after its trial: enforced, and still no billing verdict, because it was not proven by replay.
+    const kept: TheoLever = { lever: "tool-schema-description-trim", class: "lossy", params: { toolIds: ["a1"] }, gate: { savingPercent: 11, qualityDeltaPercent: 0, grader: LIVE_TRIAL_GRADER, provenAt: AT } };
+    const after = publishLever(defaultPolicy("u1", AT), kept, AT);
+    expect(policyToReductionConfig(after).toolSchemas).toEqual({ descriptions: "truncate", onlyToolIds: ["a1"] });
+    expect(policyGateVerdicts(after)).toEqual({});
+    // The same lever proven by the replay gate does carry one.
+    const replayed = publishLever(defaultPolicy("u1", AT), { ...kept, gate: { ...kept.gate!, grader: "agent" } }, AT);
+    expect(Object.keys(policyGateVerdicts(replayed))).toEqual(["tool-schema-description-trim"]);
+  });
+
   it("a description trim that names tools trims only those", () => {
     const p = defaultPolicy("u1", AT);
     p.levers.push({ lever: "tool-schema-description-trim", class: "lossless", params: { tools: ["Agent", "Workflow"], maximumDescriptionTokens: 24 } });

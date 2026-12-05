@@ -17,7 +17,8 @@ import { captureTo, digestRequest, redactBody, redactHeaders, redactText, respon
 import { captureDiff, firstDifference, readSessions } from "./capture-diff.js";
 import { SETTLE_STEP, claudeArgs, claudeEnv, readOutcome, tagLine } from "./claude.js";
 import { isVariantPath, readLedger, startMesh, variantLevers, variantPolicy } from "./mesh.js";
-import { THEO_PATH, applyTheoChoice, meshHomeFor } from "./theo.js";
+import { THEO_PATH, meshHomeFor, policyPathFor, theoChoose, theoJudge } from "./theo.js";
+import { blindToolId, extractBlindFeatures } from "../../packages/sdk-js/src/blind-features.js";
 import { random, rng } from "./fixtures.js";
 import { startNaiveFront, stripCacheMarks } from "./naive.js";
 import { buildReports, cacheStateDiffers, compare, filterRows, median, quantile, readRows, readRunsFile, renderReport, reportText } from "./report.js";
@@ -1568,17 +1569,19 @@ describe("the pass-through when the provider's connection fails", () => {
 });
 
 describe("MESH with what Theo chooses (mesh+theo)", () => {
-  it("lets him watch one unrecorded pass of each task, then applies what he chose to his own MESH", async () => {
+  const trim = "tool-schema-description-trim";
+  const onTrial = { lever: trim, class: "lossy" as const, params: { toolIds: ["hash-of-an-unused-tool"] }, trial: { startedAt: "2026-12-03T00:00:00.000Z", minimumRequests: 50, baseline: { retryRate: 0, failureRate: 0 } } };
+
+  it("lets him watch unrecorded passes, accepts the trial he offers, and has him judge it after each round", async () => {
     const { claude, calls } = stub({ replies: [{ match: "capital city of Australia", reply: "Canberra" }] });
     const started: Array<{ ledgerDir: string; levers: string[] | undefined }> = [];
     const asked: string[] = [];
+    const judged: string[] = [];
     const logged: string[] = [];
-    const lever = { lever: "tool-schema-description-trim", class: "lossless" as const, params: { toolIds: ["hash-of-an-unused-tool"] } };
     const cleanup = new Cleanup();
-    let policyAfter = "";
     try {
       await runSandbox(
-        options(claude, { tasks: ["lean-control"], paths: ["passthrough", "mesh+theo"] }), cleanup,
+        options(claude, { tasks: ["lean-control"], paths: ["passthrough", "mesh+theo"], rounds: 2 }), cleanup,
         fakeDeps({
           log: (line) => { logged.push(line); },
           startMesh: async (_target, ledgerDir, _live, _upstream, levers) => {
@@ -1588,36 +1591,45 @@ describe("MESH with what Theo chooses (mesh+theo)", () => {
           },
           theoChoose: async (ledgerDir) => {
             asked.push(ledgerDir);
-            return { report: "Theo — sandbox (autonomy: test)\nTOOLS: 14 sent, 4 called", queue: [{ lever: lever.lever, rationale: "10 of 14 tools were never called", params: lever.params }], applied: [lever] };
+            return {
+              report: "Theo — sandbox (autonomy: recommend)\nTOOLS: 14 sent, 4 called",
+              queue: [{ lever: trim, rationale: "10 of 14 tools were never called", params: onTrial.params }],
+              offers: [{ lever: trim, message: `${trim}: I would prove it on your live traffic. Start the trial?` }],
+              applied: [onTrial],
+            };
           },
-          onRow: () => {
-            // Read while the run's folder still exists: it is removed at the end.
-            const path = join(meshHomeFor(started[0]!.ledgerDir), ".mesh", "theo-policy.json");
-            if (existsSync(path)) policyAfter = readFileSync(path, "utf8");
+          theoJudge: async (ledgerDir) => {
+            judged.push(ledgerDir);
+            return judged.length === 1
+              ? { report: `ON TRIAL: ${trim}, 22 of 50 requests watched.`, outcomes: [], onTrial: [trim] }
+              : { report: `TRIAL PASSED: ${trim} kept after 51 requests, about 11.0% saved, retries and failures not up. Not billed.`, outcomes: [{ kind: "trial-passed", lever: trim, requests: 51, savingPercent: 11 }], onTrial: [] };
           },
         }),
       );
     } finally { cleanup.run(); }
 
-    // His MESH starts on the default policy, and he is asked once, about that MESH's ledger.
+    // His MESH starts on the default policy; he is asked once, and judges once after each round.
     expect(started.map((one) => one.levers)).toEqual([[]]);
     expect(asked).toEqual([started[0]!.ledgerDir]);
-    // One watching call, then the four measured runs (two paths, two phases). Only the four are recorded.
-    expect(calls()).toHaveLength(5);
+    expect(judged).toEqual([started[0]!.ledgerDir, started[0]!.ledgerDir]);
+    // One watching call, then two rounds of two paths in two phases. Only the eight measured runs are recorded.
+    expect(calls()).toHaveLength(1 + 8);
     const rows = readRows(join(scratch, "out", "runs.jsonl")) as RunRow[];
-    expect(rows.map((row) => row.path).sort()).toEqual(["mesh+theo", "mesh+theo", "passthrough", "passthrough"]);
-    // What he chose is in his MESH's policy, on top of the defaults.
-    const policy = JSON.parse(policyAfter) as { levers: Array<{ lever: string; params?: unknown }> };
-    expect(policy.levers.map((one) => one.lever)).toEqual(["tool-schema-compaction", "duplicate-context-removal", "cache-prefix-repair", "tool-schema-description-trim"]);
-    expect(policy.levers.at(-1)).toEqual(lever);
-    expect(logged.join("\n")).toContain("theo: watching one pass of lean-control before choosing (not recorded)");
-    expect(logged.join("\n")).toContain("theo: applied to his MESH for the measured rounds: tool-schema-description-trim");
-    const kept = readFileSync(join(scratch, "out", "theo-choices.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { watched: number; applied: unknown[] });
-    expect(kept.at(-1)).toMatchObject({ watched: 1, applied: [lever] });
+    expect(rows.filter((row) => row.path === "mesh+theo")).toHaveLength(4);
+    expect(rows.filter((row) => row.path === "passthrough")).toHaveLength(4);
+    const text = logged.join("\n");
+    expect(text).toContain("theo: watching one pass of lean-control before choosing (not recorded)");
+    expect(text).toContain("theo: offered a live trial, accepted here as a user would:");
+    expect(text).toContain(`theo: on trial in his MESH for the measured rounds: ${trim}`);
+    expect(text).toContain(`theo after r1: ON TRIAL: ${trim}, 22 of 50 requests watched.`);
+    expect(text).toContain(`theo after r2: TRIAL PASSED: ${trim} kept after 51 requests`);
+    const kept = readFileSync(join(scratch, "out", "theo-choices.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(kept.at(-2)).toMatchObject({ watched: 1, incomplete: 0, applied: [onTrial] });
+    expect(kept.at(-1)).toMatchObject({ afterRound: 2, outcomes: [{ kind: "trial-passed", lever: trim }], onTrial: [] });
     expect(buildReports(rows).map((report) => renderReport(report)).join("\n")).toContain("mesh+theo against pass-through");
   }, 60_000);
 
-  it("watches as many passes as asked, and says plainly when he chose nothing", async () => {
+  it("watches as many passes as asked, and says plainly when he offered nothing", async () => {
     const { claude, calls } = stub({ replies: [{ match: "capital city of Australia", reply: "Canberra" }] });
     const logged: string[] = [];
     const cleanup = new Cleanup();
@@ -1627,26 +1639,68 @@ describe("MESH with what Theo chooses (mesh+theo)", () => {
         fakeDeps({
           log: (line) => { logged.push(line); },
           startMesh: async (_target, ledgerDir) => { mkdirSync(ledgerDir, { recursive: true }); return { url: FAKE_MESH_URL, stop: () => {}, healthy: async () => true, ledgerDir }; },
-          theoChoose: async () => ({ report: "Theo — sandbox", queue: [{ lever: "output-effort-low", rationale: "generic" }], applied: [] }),
+          theoChoose: async () => ({ report: "Theo — sandbox", queue: [{ lever: "output-effort-low", rationale: "generic" }], offers: [], applied: [] }),
+          theoJudge: async () => ({ report: "Theo — sandbox", outcomes: [], onTrial: [] }),
         }),
       );
     } finally { cleanup.run(); }
     expect(calls()).toHaveLength(3 + 4); // three watching calls, then two paths in two phases
     const text = logged.join("\n");
     expect(text).toContain("theo: watching 3 passes of lean-control before choosing (not recorded)");
-    expect(text).toContain("theo: WARNING he chose nothing he could apply");
+    expect(text).toContain("theo: WARNING he offered nothing that could be tried");
     expect(text).toContain("its figures say nothing about Theo");
     expect(parseRunnerArgs(["--theo-passes", "2"]).theoPasses).toBe(2);
     expect(() => parseRunnerArgs(["--theo-passes", "0"])).toThrow();
-  }, 60_000);
-
-  it("is a path name of its own, not a lever called theo", () => {
     expect(parseRunnerArgs(["--paths", "passthrough,mesh+theo"]).paths).toEqual(["passthrough", "mesh+theo"]);
     expect(THEO_PATH).toBe("mesh+theo");
-    // Nothing to apply leaves the default policy as it is.
-    const ledgerDir = join(workdir("theo-none"), "ledger");
-    const path = applyTheoChoice(ledgerDir, { report: "", queue: [], applied: [] }, "2026-12-02T00:00:00.000Z");
-    expect((JSON.parse(readFileSync(path, "utf8")) as { levers: unknown[]; version: number })).toMatchObject({ version: 1, levers: variantPolicy([], "2026-12-02T00:00:00.000Z").levers });
+  }, 60_000);
+
+  it("drives the product's own flow: Theo offers, `mesh theo --accept` runs, the policy holds the trim on trial", async () => {
+    // What a sandbox MESH leaves behind after an agent that sends three tools and calls one: a key and a feature spool.
+    const root = workdir("theo-flow");
+    const ledgerDir = join(root, "ledger");
+    mkdirSync(join(meshHomeFor(ledgerDir), ".mesh"), { recursive: true });
+    mkdirSync(ledgerDir, { recursive: true });
+    const key = "the-key-this-mesh-wrote";
+    writeFileSync(join(root, "blind.key"), `${key}\n`);
+    writeFileSync(policyPathFor(ledgerDir), `${JSON.stringify(variantPolicy([], "2026-12-03T00:00:00.000Z"), null, 2)}\n`);
+    const tools = [
+      { name: "run_shell", description: "Run a command. Never force a push. ".repeat(60), input_schema: { type: "object" } },
+      { name: "start_subagent", description: "Start another agent to work in parallel. ".repeat(60), input_schema: { type: "object" } },
+      { name: "schedule_wakeup", description: "Wake later to check on something. ".repeat(30), input_schema: { type: "object" } },
+    ];
+    const lines = Array.from({ length: 24 }, (_, turn) => JSON.stringify({
+      requestId: `r${turn}`, applicationId: "proxy", timestamp: "2026-12-03T10:00:00.000Z",
+      features: extractBlindFeatures({
+        model: "claude-haiku-4-5", system: "You are a coding agent.", tools,
+        messages: [
+          { role: "user", content: "Fix the failing test." },
+          ...Array.from({ length: turn }, (_unused, index) => [
+            { role: "assistant", content: [{ type: "tool_use", id: `t${index}`, name: "run_shell", input: { command: "npm test" } }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: `t${index}`, content: "1 failing" }] },
+          ]).flat(),
+        ],
+      }, { hmacKey: key }),
+    }));
+    writeFileSync(join(ledgerDir, "proxy-anthropic.features.jsonl"), `${lines.join("\n")}\n`);
+
+    const choice = await theoChoose(ledgerDir);
+    expect(choice.queue.map((candidate) => candidate.lever)).toContain(trim);
+    expect(choice.offers).toHaveLength(1);
+    expect(choice.offers[0]!.message).toContain("I cannot prove this by replay without a provider key");
+    const ids = [blindToolId("start_subagent", key), blindToolId("schedule_wakeup", key)].sort();
+    expect(choice.applied).toHaveLength(1);
+    expect(choice.applied[0]).toMatchObject({ lever: trim, class: "lossy", params: { toolIds: ids }, trial: { minimumRequests: 50 } });
+    expect(choice.applied[0]!.gate).toBeUndefined();
+    // The file his MESH hot-reloads now holds it, on trial, beside the defaults.
+    const policy = JSON.parse(readFileSync(policyPathFor(ledgerDir), "utf8")) as { default: { levers: Array<{ lever: string; trial?: unknown; gate?: unknown }> } };
+    const written = policy.default.levers.find((lever) => lever.lever === trim)!;
+    expect(written.trial).toBeDefined();
+    expect(written.gate).toBeUndefined();
+    // With no traffic since, a later cycle judges nothing: the trial is still running.
+    const verdict = await theoJudge(ledgerDir);
+    expect(verdict.outcomes).toEqual([]);
+    expect(verdict.onTrial).toEqual([trim]);
   });
 });
 

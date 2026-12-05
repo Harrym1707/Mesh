@@ -22,7 +22,7 @@ import {
 } from "./rivals/index.js";
 import { startNaiveFront, type NaiveFront } from "./naive.js";
 import { identifyMesh, isVariantPath, readLedger, startMesh, variantLevers, type MeshTarget, type RunningMesh } from "./mesh.js";
-import { THEO_PATH, applyTheoChoice, theoChoose } from "./theo.js";
+import { THEO_PATH, theoChoose, theoJudge } from "./theo.js";
 import { rng } from "./fixtures.js";
 import { TASKS, drawTasks, selectTasks, weightedTasks } from "./tasks/index.js";
 import {
@@ -221,6 +221,8 @@ export type RunnerDeps = {
   startRival: typeof startRival;
   /** One cycle of Theo over what a sandbox MESH spooled. Replaced in tests. */
   theoChoose: typeof theoChoose;
+  /** A later cycle of Theo, after each measured round: he judges his trial. Replaced in tests. */
+  theoJudge: typeof theoJudge;
   /** Asked before every run; true stops the loop after the current run. */
   stopRequested: () => boolean;
   onRow?: (row: Row) => void;
@@ -238,6 +240,7 @@ export function defaultDeps(): RunnerDeps {
     rivalsDir: DEFAULT_RIVALS_DIR,
     startRival,
     theoChoose,
+    theoJudge,
     stopRequested: () => false,
   };
 }
@@ -553,17 +556,19 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
         }
       }
     }
+    // He runs as `mesh start` runs him (recommend, nothing to replay), offers a
+    // live trial of what he found, and the sandbox accepts it as a user would.
     const choice = await deps.theoChoose(theoMesh.ledgerDir);
     const chosenAt = deps.now().toISOString();
-    applyTheoChoice(theoMesh.ledgerDir, choice, chosenAt);
     for (const line of choice.report.split("\n")) deps.log(`  theo: ${line}`);
     for (const candidate of choice.queue) deps.log(`  theo: queued ${candidate.lever}: ${candidate.rationale}`);
+    for (const offer of choice.offers) deps.log(`  theo: offered a live trial, accepted here as a user would: ${offer.message}`);
     deps.log(choice.applied.length > 0
-      ? `  theo: applied to his MESH for the measured rounds: ${choice.applied.map((lever) => lever.lever).join(", ")}`
-      : `  theo: WARNING he chose nothing he could apply from what he saw, so ${THEO_PATH} runs MESH's defaults: its figures say nothing about Theo.` +
+      ? `  theo: on trial in his MESH for the measured rounds: ${choice.applied.map((lever) => lever.lever).join(", ")}`
+      : `  theo: WARNING he offered nothing that could be tried from what he saw, so ${THEO_PATH} runs MESH's defaults: its figures say nothing about Theo.` +
         (incomplete > 0 ? " Watching runs did not complete." : " He needs 20 requests with tools to call a tool unused: try --theo-passes 2, or more tasks."));
     // What he chose, kept beside the runs: tools appear as keyed hashes only.
-    appendFileSync(join(options.out, "theo-choices.jsonl"), `${JSON.stringify({ at: chosenAt, invocation, watched: seen, incomplete, queue: choice.queue, applied: choice.applied })}\n`);
+    appendFileSync(join(options.out, "theo-choices.jsonl"), `${JSON.stringify({ at: chosenAt, invocation, watched: seen, incomplete, queue: choice.queue, offers: choice.offers, applied: choice.applied })}\n`);
   }
 
   rounds: for (let round = 1; options.loop || round <= options.rounds; round += 1) {
@@ -683,6 +688,18 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
         }
         removeSessionFolders(root, workdir);
         rmSync(workdir, { recursive: true, force: true });
+      }
+    }
+    // Theo runs again after each round, as he would every few minutes beside
+    // `mesh start`: once his trial has covered its requests he keeps the lever
+    // or takes it out, on what the ledger shows.
+    if (theoMesh?.ledgerDir !== undefined) {
+      const verdict = await deps.theoJudge(theoMesh.ledgerDir);
+      for (const line of verdict.report.split("\n")) {
+        if (/^(ON TRIAL|TRIAL PASSED|TRIAL ENDED|RESTORED|ROLLED BACK)/.test(line)) deps.log(`  theo after r${round}: ${line}`);
+      }
+      if (verdict.outcomes.length > 0) {
+        appendFileSync(join(options.out, "theo-choices.jsonl"), `${JSON.stringify({ at: deps.now().toISOString(), invocation, afterRound: round, outcomes: verdict.outcomes, onTrial: verdict.onTrial })}\n`);
       }
     }
     if (settingsHash() !== settingsBefore) {
