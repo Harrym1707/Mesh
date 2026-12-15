@@ -192,7 +192,9 @@ export function realDeps(options: RealEnvOptions = {}): PipelineDeps {
       const types = await run("corepack", ["pnpm", "typecheck"], worktree, 600_000);
       checks.push({ name: "typecheck", ok: types.ok, detail: types.ok ? "" : tail(types.output) });
       heartbeat();
-      const tests = await run("npx", ["vitest", "run"], worktree, 1_500_000);
+      // Some tests drive real git and take about five seconds under load, vitest's own limit
+      // for one test. A slow machine must not read as a broken branch.
+      const tests = await run("npx", ["vitest", "run", "--testTimeout=30000"], worktree, 1_500_000);
       checks.push({ name: "tests", ok: tests.ok, detail: tail(tests.output, 6) });
       heartbeat();
       return checks;
