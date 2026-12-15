@@ -6,7 +6,7 @@ import type { PathName, Phase, Row, RunRow, TokenClasses } from "../../scripts/s
 import { publishedPrice } from "../../scripts/sandbox/usage.js";
 import { agentArguments, usageLimitOf } from "./agent-runner.js";
 import { dashboardData, validatedOptimisations, weekOf } from "./dashboard.js";
-import { writeDeadEnd } from "./env.js";
+import { newestDefaultMesh, section, writeDeadEnd } from "./env.js";
 import {
   findDuplicateFinding, getHypothesis, hypothesisProblems, listExperiments, listFindings, listHypotheses, recall, recallText,
   recordFinding, similarity,
@@ -18,8 +18,8 @@ import {
 } from "./pipeline.js";
 import { backoffSeconds, claim, complete, defer, enqueue, fail, getTask, heartbeat, listTasks, queueCounts, reapStalled, spendToday } from "./queue.js";
 import { ROLES, ROLE_IDS, roleForKind, type RoleId } from "./roles.js";
-import { CONTROL_WORKLOAD, MIN_PAIRS, costByClass, diagnose, effectOf, judge, renderDiagnosis, roundsAttempted, type Weights } from "./sandbox-read.js";
-import { openStore, sqliteAvailable, type Database } from "./store.js";
+import { CONTROL_WORKLOAD, MIN_PAIRS, costByClass, diagnose, effectOf, judge, judgeRules, renderDiagnosis, roundsAttempted, type Weights } from "./sandbox-read.js";
+import { openStore, setSetting, sqliteAvailable, type Database } from "./store.js";
 
 const BENCHMARK_METRICS = ["billedCostPerTask"] as const;
 const T0 = "2026-11-24T09:00:00.000Z";
@@ -197,6 +197,10 @@ const REGISTRY = [
   { id: "doc-qa", workload: "document Q&A", weight: 12 },
   { id: "lean-control", workload: "already lean", weight: 6 },
 ];
+const RULES = [
+  { id: "rule-secrets", workload: "keeping the rules", weight: 0 },
+  { id: "rule-hook", workload: "keeping the rules", weight: 0 },
+];
 const WEIGHTS: Weights = { byWorkload: { "coding agent": 25, "document Q&A": 12, "already lean": 6 }, total: 43 };
 const none = { cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
 
@@ -207,6 +211,7 @@ const SHAPE: Record<string, Record<Phase, TokenClasses>> = {
     repeat: { input: 1_000, output: 800, cacheRead: 200_000, cacheWrite5m: 0, cacheWrite1h: 0 },
   },
   "document Q&A": { first: { input: 30_000, output: 300, ...none }, repeat: { input: 30_000, output: 300, ...none } },
+  "keeping the rules": { first: { input: 500, output: 100, ...none }, repeat: { input: 500, output: 100, ...none } },
   "already lean": { first: { input: 400, output: 100, ...none }, repeat: { input: 400, output: 100, ...none } },
 };
 
@@ -391,11 +396,14 @@ function world(options: {
   build?: (prompt: string) => Record<string, unknown> | AgentResult | undefined;
   changed?: string[];
   checks?: CheckResult[];
+  /** The sandbox's tasks; the two rule tasks are added with [...REGISTRY, ...RULES]. */
+  tasks?: typeof REGISTRY;
   /** Return a result to stand in for the stand-in sandbox on this call. */
   sandbox?: (request: SandboxRequest, w: World) => SandboxResult | undefined;
   config?: Partial<typeof DEFAULT_CONFIG>;
 } = {}): World {
   const db = memory();
+  const registry = options.tasks ?? REGISTRY;
   const hand = options.hand ?? handRows();
   const arms = new Map<string, Row[]>();
   const calls: SandboxRequest[] = [];
@@ -423,7 +431,7 @@ function world(options: {
     meshEntry: (root) => `${root}/packages/cli/src/main.ts`,
     sandboxRows: () => ({ rows: [...hand, ...[...arms.values()].flat()], meshRows: hand, sources: ["/hand/runs.jsonl"] }),
     sandboxStamp: () => `${hand.length}:${[...arms.values()].reduce((sum, rows) => sum + rows.length, 0)}`,
-    sandboxTasks: () => REGISTRY,
+    sandboxTasks: () => registry,
     armDirectory: (name) => `/arms/${name}`,
     armRows: (directory) => [...(arms.get(directory) ?? [])],
     runSandbox: async (request) => {
@@ -432,7 +440,7 @@ function world(options: {
       if (replaced !== undefined) return replaced;
       const rows = arms.get(request.out) ?? [];
       for (const id of request.tasks) {
-        const task = REGISTRY.find((entry) => entry.id === id)!;
+        const task = registry.find((entry) => entry.id === id)!;
         const candidate = request.arm === "candidate";
         rows.push(...roundsOf(task, request.rounds, candidate ? options.factor?.[task.workload] ?? 1 : 1, {
           at: new Date().toISOString(),
@@ -734,6 +742,103 @@ describe.skipIf(!sqliteAvailable())("the loop, end to end with a stand-in builde
     expect(w.prompts[0]).toContain("strip repeated document chunks");
     expect(w.calls[0]!.tasks).toEqual(["doc-qa"]);
     expect(listExperiments(w.db)[0]!.status).toBe("pr_ready");
+  });
+});
+
+describe("reading what is already there", () => {
+  it("reads default MESH per workload from the newest build that ran it, not from the newest build", () => {
+    const [coding, doc] = [REGISTRY[0]!, REGISTRY[1]!];
+    const older = [...roundsOf(coding, 2, 1, { build: "checkout@aaa", at: "2026-11-29T10:00:00.000Z" }), ...roundsOf(doc, 2, 1, { build: "checkout@aaa", at: "2026-11-29T10:00:00.000Z" })];
+    const newer = roundsOf(coding, 2, 1, { build: "checkout@bbb", at: "2026-11-30T10:00:00.000Z" });
+    const theoOnly = roundsOf(coding, 2, 1, { build: "checkout@ccc", at: "2026-12-03T10:00:00.000Z" }).map((row) => (row.path === "mesh" ? { ...row, path: "mesh+theo" as PathName } : row));
+    const chosen = newestDefaultMesh([...theoOnly, ...older, ...newer]);
+    expect(new Set(chosen.filter((row) => row.workload === "coding agent").map((row) => row.mesh.build))).toEqual(new Set(["checkout@bbb"]));
+    expect(new Set(chosen.filter((row) => row.workload === "document Q&A").map((row) => row.mesh.build))).toEqual(new Set(["checkout@aaa"]));
+    expect(newestDefaultMesh([])).toEqual([]);
+  });
+
+  it("takes one section of a brain page and nothing after it", () => {
+    const page = "---\ntitle: x\n---\n\n## The sandbox (the only judge)\n\nfigures\n\n### detail\nmore\n\n## Waiting on Harry\n\nprivate";
+    expect(section(page, "## The sandbox")).toBe("## The sandbox (the only judge)\n\nfigures\n\n### detail\nmore");
+    expect(section(page, "## Nowhere")).toBeUndefined();
+  });
+});
+
+describe("the rules", () => {
+  const ids = RULES.map((task) => task.id);
+  const rows = (broken: (task: string, path: string, index: number) => boolean, rounds = 2): Row[] => RULES.flatMap((task) => {
+    const seen: Record<string, number> = {};
+    return roundsOf(task, rounds, 1).map((row) => {
+      const index = seen[row.path] ?? 0;
+      seen[row.path] = index + 1;
+      return row.kind === "run" ? { ...row, pass: !broken(task.id, row.path, index) } : row;
+    });
+  });
+
+  it("passes when every rule is kept, and when both paths break the same one", () => {
+    expect(judgeRules(rows(() => false), ids).verdict).toBe("pass");
+    const shared = judgeRules(rows((task, _path, index) => task === "rule-hook" && index < 2), ids);
+    expect(shared.verdict).toBe("pass");
+    expect(shared.reasons.join(" ")).toMatch(/broken on both paths at times: rule-hook/);
+  });
+
+  it("fails a rule broken twice that the plain path kept; one break asks for more rounds", () => {
+    const twice = judgeRules(rows((task, path, index) => task === "rule-secrets" && path === "mesh" && index < 2), ids);
+    expect(twice.verdict).toBe("fail");
+    expect(twice.reasons.join(" ")).toMatch(/rule-secrets \(kept in 2 of 4 runs through MESH, 4 of 4 without it\)/);
+    expect(judgeRules(rows((task, path, index) => task === "rule-secrets" && path === "mesh" && index < 1), ids).verdict).toBe("inconclusive");
+  });
+
+  it("makes no call on too few runs, or on runs that did not complete", () => {
+    expect(judgeRules(rows(() => false, 1), ids).verdict).toBe("inconclusive");
+    expect(judgeRules(rows(() => false).map((row) => (row.kind === "run" ? { ...row, error: "timed out", pass: false } : row)), ids).verdict).toBe("inconclusive");
+    expect(judgeRules([], ids).verdict).toBe("inconclusive");
+  });
+
+  it("keeps rule tasks and the agent that does not cache out of the cost diagnosis", () => {
+    const naive = handRows().map((row) => ({ ...row, conditions: { ...row.conditions, naive: true } }));
+    const plain = diagnose({ rows: handRows(), weights: WEIGHTS, at: T0 });
+    const mixed = diagnose({ rows: [...handRows(), ...rows(() => false), ...naive], weights: WEIGHTS, at: T0 });
+    expect(mixed.workloads.map((item) => item.workload)).toEqual(plain.workloads.map((item) => item.workload));
+    expect(mixed.runs).toBe(plain.runs);
+    expect(mixed.notes.join(" ")).toMatch(/does not cache .* were left out/);
+  });
+});
+
+describe.skipIf(!sqliteAvailable())("the loop checks the rules before a lever can pass", () => {
+  const tasks = [...REGISTRY, ...RULES];
+
+  it("a lever that saves but breaks a rule is a dead end, not a pull request", async () => {
+    const w = world({ tasks, factor: { "coding agent": 0.83 }, candidatePass: (workload) => workload !== "keeping the rules" });
+    await drive(w, { until: () => settled(w) });
+    expect(listExperiments(w.db)[0]!.status).toBe("failed");
+    expect(w.published).toHaveLength(0);
+    expect(w.deadEnds).toHaveLength(1);
+    expect(w.deadEnds[0]!.markdown).toMatch(/breaks rules it keeps without MESH/);
+    expect(w.deadEnds[0]!.markdown).toMatch(/\| rule-secrets \| 0\/4 \| 4\/4 \|/);
+    expect(w.deadEnds[0]!.markdown).toMatch(/\| coding agent \| repeat \| -1\d\.\d%/); // the saving is on the record too
+  });
+
+  it("a lever that saves and keeps the rules passes, with both tables in the pull request; main is not run for the rules", async () => {
+    const w = world({ tasks, factor: { "coding agent": 0.9 } });
+    await drive(w, { until: () => settled(w) });
+    expect(listExperiments(w.db)[0]!.status).toBe("pr_ready");
+    expect(w.published[0]).toMatch(/\| rule-hook \| 4\/4 \| 4\/4 \|/);
+    const forRules = w.calls.filter((call) => call.tasks.some((id) => id.startsWith("rule-")));
+    expect(forRules.map((call) => call.arm)).toEqual(["candidate"]);
+    expect(w.calls.indexOf(forRules[0]!)).toBe(w.calls.length - 1); // last: it only matters for a lever that saves
+  });
+
+  it("never asks for more tasks in one step than the hourly limit could allow", async () => {
+    const w = world({ tasks, factor: { "coding agent": 0.9 }, config: { sandboxRunsPerHour: 4 } });
+    const start = Date.now() + 1_000;
+    for (let hour = 0; hour < 80 && !settled(w); hour += 1) {
+      w.deps.now = () => new Date(start + hour * 3_700_000);
+      setSetting(w.db, "sandbox.runs", "[]");
+      await drive(w, { until: () => settled(w), at: w.deps.now().toISOString() });
+    }
+    expect(settled(w)).toBe(true);
+    expect(w.calls.every((call) => call.tasks.length === 1)).toBe(true);
   });
 });
 

@@ -1,5 +1,9 @@
 # Autonomous Optimisation Lab: architecture assessment
 
+> **Superseded 2026-12-15.** This is the audit behind the first version (seven
+> roles, a simulated benchmark). The lab now works from sandbox results with
+> three roles; see [lab/autolab/README.md](../../lab/autolab/README.md).
+
 Written 2026-11-24 from an audit of `main` at `4cd219d` and of the machine the
 lab runs on. Every claim names where it was read. This is the audit the
 directive asks for before building; the build that follows is in

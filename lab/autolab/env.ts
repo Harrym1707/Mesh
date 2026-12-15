@@ -111,6 +111,27 @@ export function writeDeadEnd(directory: string | undefined, markdown: string, da
   }
 }
 
+/** One section of a Markdown page: from its heading to the next of the same level. */
+export function section(text: string, heading: string): string | undefined {
+  const start = text.startsWith(heading) ? 0 : text.indexOf(`\n${heading}`);
+  if (start < 0) return undefined;
+  const end = text.indexOf("\n## ", start + heading.length);
+  return text.slice(start, end < 0 ? undefined : end).trim().slice(0, 10_000);
+}
+
+/**
+ * From rows made by hand: for each workload, those of the newest checkout build
+ * that ran default MESH on it. The newest build overall will not do: a session
+ * that only measured another path (`mesh+theo`, one lever) has no default rows.
+ */
+export function newestDefaultMesh(rows: Row[]): Row[] {
+  const checkouts = rows.filter((row) => row.mesh.build.startsWith("checkout@") && row.conditions.naive !== true)
+    .sort((left, right) => left.at.localeCompare(right.at));
+  const newest = new Map<string, string>();
+  for (const row of checkouts) if (row.kind === "run" && row.path === "mesh") newest.set(row.workload, row.mesh.build);
+  return checkouts.filter((row) => newest.get(row.workload) === row.mesh.build);
+}
+
 function runsFiles(): { hand: string; arms: { name: string; file: string }[] } {
   const home = labSandboxHome();
   const arms = existsSync(home)
@@ -124,6 +145,8 @@ export type RealEnvOptions = {
   baseBranch?: string;
   remote?: string;
   model?: string;
+  /** Stands in for the `claude` binary in sandbox runs, for an offline check of the wiring. Also MESH_AUTOLAB_CLAUDE. */
+  claude?: string;
 };
 
 export function realDeps(options: RealEnvOptions = {}): PipelineDeps {
@@ -133,6 +156,7 @@ export function realDeps(options: RealEnvOptions = {}): PipelineDeps {
   const baseBranch = options.baseBranch ?? "main";
   const worktrees = join(home, "worktrees");
   const baselines = join(home, "baselines");
+  const claude = options.claude ?? process.env.MESH_AUTOLAB_CLAUDE;
 
   return {
     repositoryRoot: root,
@@ -211,11 +235,7 @@ export function realDeps(options: RealEnvOptions = {}): PipelineDeps {
       const mains = armRows.filter((entry) => entry.name.startsWith("main-") && entry.rows.length > 0)
         .sort((left, right) => (left.rows.at(-1)!.at).localeCompare(right.rows.at(-1)!.at));
       let meshRows: Row[] = mains.at(-1)?.rows ?? [];
-      if (meshRows.length === 0) {
-        const checkouts = handRows.filter((row) => row.mesh.build.startsWith("checkout@"));
-        const newest = checkouts.at(-1)?.mesh.build;
-        meshRows = checkouts.filter((row) => row.mesh.build === newest);
-      }
+      if (meshRows.length === 0) meshRows = newestDefaultMesh(handRows);
       return { rows, meshRows, sources: [hand, ...arms.map((entry) => entry.file)].filter((file) => existsSync(file)) };
     },
 
@@ -232,6 +252,7 @@ export function realDeps(options: RealEnvOptions = {}): PipelineDeps {
         "--mesh-bin", request.meshBin, "--tasks", request.tasks.join(","), "--paths", "passthrough,mesh",
         "--rounds", String(request.rounds), "--model", request.model, "--max-runs-per-hour", String(request.maxRunsPerHour),
         "--out", request.out, "--json",
+        ...(claude !== undefined && claude !== "" ? ["--claude", claude] : []),
       ];
       let output = "";
       let settled = false;
@@ -263,14 +284,16 @@ export function realDeps(options: RealEnvOptions = {}): PipelineDeps {
       const brain = brainDirectory(root);
       if (brain === undefined) return undefined;
       try {
-        const text = readFileSync(join(brain, "business/market-review-2026-11-23-provider-levers.md"), "utf8");
-        const start = text.indexOf("## 3. The size of each prize");
-        if (start < 0) return undefined;
-        const end = text.indexOf("\n## ", start + 4);
-        return text.slice(start, end < 0 ? undefined : end).slice(0, 10_000);
+        return section(readFileSync(join(brain, "business/market-review-2026-11-23-provider-levers.md"), "utf8"), "## 3. The size of each prize");
       } catch {
         return undefined;
       }
+    },
+
+    sandboxFindings: () => {
+      const brain = brainDirectory(root);
+      if (brain === undefined) return undefined;
+      try { return section(readFileSync(join(brain, "STATE.md"), "utf8"), "## The sandbox"); } catch { return undefined; }
     },
 
     publish: (experiment: Experiment, body: string) => {

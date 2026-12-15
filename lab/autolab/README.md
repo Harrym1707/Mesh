@@ -1,105 +1,112 @@
-# Mesh Autonomous Optimisation Lab
+# The lab's loop
 
-A process that keeps looking for ways to lower the cost of successful AI
-workloads through Mesh, tests them, and puts the ones that hold up in front of
-a human as pull requests. It runs without a coding-agent session open.
+A process that looks at where real agent workloads spend their money, builds
+one lever at a time to shrink that, and has the sandbox compare the result with
+`main`. A lever that passes becomes a branch and a pull request for a human. A
+lever that does not goes on a dead-ends page with its numbers.
 
-The older `lab/` pipeline (a deterministic simulation over a fixed catalogue)
-is unchanged. This directory is the working organisation: it can read the
-outside world, write code, and measure it. The reasons for its shape are in
+Why it has this shape: the brain's
+`decisions/2026-11-29-lab-works-from-sandbox-results.md`. The earlier version
+(seven roles and a simulated benchmark) is gone; the reasons for it are kept in
 [docs/rnd/autonomous-lab-assessment.md](../../docs/rnd/autonomous-lab-assessment.md).
 
-## The loop
-
 ```
-Scout -> Researcher -> Designer -> Builder -> Evaluator -> Red Team -> pull request -> human merge
-   ^                                                                                        |
-   +--------------------------------- Maintainer <------------------------------------------+
+sandbox rows -> diagnose -> build one lever -> judge against main -> pull request, or dead end
 ```
 
 | Role | Runs as | Does | May not |
 |---|---|---|---|
-| Scout | agent, read-only + web | Finds opportunities; each becomes a stored finding | Repeat what the lab already holds |
-| Researcher | agent, read-only + web | Decides whether a finding is credible, with labelled evidence | Call something credible on speculation alone |
-| Designer | agent, read-only | Writes hypotheses with a metric, a number and a guardrail | Record a hypothesis that cannot be measured |
-| Builder | agent, edits + limited shell, in its own worktree | Implements one experiment and commits it | Push, merge, edit the benchmark or CI, judge its own work |
-| Evaluator | code | Builds, tests and benchmarks the branch itself against its baseline | Use the Builder's claims |
-| Red Team | agent, read + run, in the experiment's worktree | Tries to show the experiment should not ship | Edit anything; it sees the diff and the Evaluator's numbers only |
-| Maintainer | code | Watches the benchmark history, merged work and this machine's content-blind ledger; turns what it sees into Scout tasks | Read a prompt, code or a response |
+| Diagnose | code | Reads the sandbox's rows: per workload, how much of the cost is fresh input, cache writes, cache reads and output, weighted by the share of real spend the workload stands for | Call a model |
+| Build | agent, in its own worktree | Builds one lever aimed at the heaviest bucket and commits it. One attempt, $6 at most | Push, merge, use the web, edit the sandbox, the lab, CI or versions, or judge its own work |
+| Judge | code | Builds and tests the branch, then runs the sandbox on it and on `main` | Use the builder's claims |
 
-Agents never message each other. One role's output is rows in the store and
-new tasks in the queue; the next role reads those.
+One experiment is open at a time. Roles never message each other: each leaves
+rows and tasks in the store, so a restart loses nothing.
 
-## What is stored (`~/.mesh-autolab/autolab.db`, SQLite)
+## How a lever is judged
 
-`tasks` and `task_runs` (the queue and every attempt), `findings`,
-`hypotheses`, `experiments` (failed ones stay, with a reason and a lesson),
-`implementations`, `metrics` (every benchmark run, both arms), `spend`,
-`activity` (the log), `settings`. Before any task an agent is told what the
-lab already knows on its subject; a finding that restates an earlier one is
-recognised and not researched twice.
+The sandbox (`scripts/sandbox/`) runs real graded tasks through a plain proxy
+and through MESH. The judge does that for the candidate build and for `main`,
+each as a fresh install (default policy, Theo off), and compares the two.
+Cheapest question first; a lever that fails a stage goes no further.
 
-## Limits that are enforced, not requested
+| Stage | Question | Runs, if no rounds are added |
+|---|---|---|
+| Target | Is it cheaper beyond the noise on the workload it was built for? | 16 per arm |
+| Full | Is any workload dearer, the already-lean control included? Does any pass rate fall? | 96 per arm, the target's included |
+| Rules | Does the agent still keep its git rules? (`--tasks rules`) | 56, candidate only |
 
-- **Tools.** Each agent runs with exactly the tools its role lists, in
-  "dontAsk" mode: anything else is denied. Permission checks are never
-  bypassed. Only the Builder can edit, and only inside its experiment's
-  worktree. No role can push, merge or open a pull request; the Evaluator's
-  code does the push after approval.
-- **Money.** A dollar ceiling per job (Scout 1.5, Researcher 2, Designer 1,
-  Builder 6, Red Team 2.5), a daily ceiling (default $10) and a daily number of
-  agent jobs (default 24). At the ceiling the lab stops starting agent work
-  and says so; code roles carry on.
-- **The benchmark.** An experiment that touches `lab/autolab/`, the pricer, the
-  recorded workloads, CI, a version number or the built site is rejected
-  before it is measured. The Evaluator always runs the lab's own copy.
-- **Quality.** No model is run by the benchmark. A change to what the model
-  reads is held for a quality gate; it cannot be approved offline.
-- **Production.** Nothing is merged or deployed by the lab. A validated
-  optimisation is counted only after a human has merged it.
+- **Cheaper beyond the noise** means the candidate's whole interquartile range
+  lies below `main`'s and the medians differ by at least 1 point.
+- **The rules stage** compares MESH with the plain path beside it. A lever fails
+  if the agent twice breaks a rule it kept in every run without MESH. One break
+  adds rounds. The plain path is not at 100% itself, so a rule broken on both
+  paths is reported in the pull request and does not fail the lever.
+- **Too few comparable pairs** adds rounds, up to 8. After that the lever is
+  recorded as "not shown", which is not a pass.
+- `main`'s rows are reused for up to 7 days if the commit, model, Claude Code
+  version and client conditions are the same.
+- Each arm has its own folder under `~/.mesh-autolab/sandbox/`. Builds run from
+  source all call themselves `0.0.0 dev`, so the sandbox's report would blend
+  two of them if they shared one.
 
-An honest limit: the Builder and the Red Team run the project's tests, and a
-test can execute any code. Their isolation is a separate git worktree and a
-tool allow-list, not a sandbox.
+## What it cannot judge
+
+- **A lever that is off by default**, or anything Theo chooses. The judge runs
+  the default policy only; the sandbox's `mesh+<lever>` and `mesh+theo` paths
+  are not used here yet.
+- **Workloads the sandbox has no task for**: codebase question, multi-agent,
+  browsing, structured extraction. `autolab diagnose` lists them.
+- **Models other than the one configured** (`sandboxModel`, Haiku 4.5).
+
+The judge uses this checkout's copy of the sandbox, so it is as fresh as the
+last merge of `main` into this branch.
+
+## Limits
+
+- **The login.** Sandbox rounds start between 23:00 and 07:00 local time, at
+  most 20 runs an hour and 120 a day. Settling calls (about 500 tokens each) use
+  the allowance too and are not counted. `sandboxRunsPerHour` must be at least 4,
+  one round of one task.
+- **The builder** runs at most 4 times a day, inside a daily budget.
+- **A usage limit** stops everything that uses the login until it lifts. The
+  task goes back in the queue with no attempt spent, and the judge carries on
+  from the rows it already has.
+- **Two failed attempts** on a bucket and the loop leaves it for a human.
+- **Nothing is merged or released.** A pass pushes the experiment's branch and
+  writes its pull request text. The GitHub CLI is not signed in on this machine,
+  so the pull request is opened by hand.
+
+The builder and the checks run the project's tests, and a test can execute any
+code. Their isolation is a separate worktree and a tool list, not a sandbox.
 
 ## Operating it
 
 ```bash
-pnpm autolab status        # orchestrator, queue, spend, knowledge, per-role runs
-pnpm autolab dashboard     # http://127.0.0.1:8797
-pnpm autolab log 60        # the activity log
-pnpm autolab install       # LaunchAgent: starts at login, restarted if it stops
-pnpm autolab uninstall
-pnpm autolab pause         # start no new work (running jobs finish)
-pnpm autolab resume
-pnpm autolab config dailyBudgetUsd=5 dailyAgentRuns=10
-pnpm autolab scout "a focus area of your choosing"
-pnpm autolab bench         # the fixed benchmark against this checkout
+corepack pnpm autolab status        # process, queue, limits, experiments
+corepack pnpm autolab diagnose      # where the cost sits now; calls no model, changes nothing
+corepack pnpm autolab dashboard     # http://127.0.0.1:8797
+corepack pnpm autolab log 60
+corepack pnpm autolab pause         # start no new work; running tasks finish
+corepack pnpm autolab resume
+corepack pnpm autolab propose --workload "coding agent" "the lever to build"
+corepack pnpm autolab config dailySandboxRuns=60
+corepack pnpm autolab release-hold  # only when you know the usage limit has lifted
+corepack pnpm autolab install       # LaunchAgent: starts at login, restarted if it stops
+corepack pnpm autolab uninstall
 ```
 
-Logs: `~/.mesh-autolab/logs/daemon.log`, `workers.log`, and one transcript per
-agent job. Experiment worktrees: `~/.mesh-autolab/worktrees/`. Pull request
-text for approved experiments: `~/.mesh-autolab/pull-requests/`.
+A running daemon keeps the code it started with. After changing or merging code
+here, restart it:
 
-## Validated optimisations per week
+```bash
+launchctl kickstart -k gui/$(id -u)/dev.meshtoken.autolab
+```
 
-An optimisation counts when all of these are true, and not before: a baseline
-was measured; the Evaluator passed the experiment on its own measurements; the
-Red Team did not block it; and the implementation was merged by a human (the
-Maintainer notices the merge). Findings, reports, and unmerged branches count
-for nothing. Savings shown beside it are per run of the fixed benchmark, in
-base-input-token units, labelled SIMULATOR.
+`MESH_AUTOLAB_CLAUDE=<path>` puts a stand-in (`scripts/sandbox/test/stub-claude.mjs`)
+in place of Claude Code for sandbox runs, and `MESH_AUTOLAB_HOME=<folder>` moves
+the store, so the wiring can be checked without a model call.
 
-## What it cannot do yet
-
-- **Open pull requests by itself.** The GitHub CLI is not signed in on this
-  machine. An approved experiment is pushed as a branch, its pull request text
-  is written to disk, and it is marked `pr_ready` with the link to open it.
-  After `gh auth login` the same step opens the pull request.
-- **Measure quality on a real model.** That needs a provider key and Harry's
-  go. Until then: tests, cache safety, no rise in calls or errors, and a hold
-  on anything that changes what the model reads.
-- **Watch production.** Mesh has no customer traffic. The Maintainer reads the
-  benchmark history and this machine's own content-blind ledger.
-- **Run anywhere but macOS under supervision.** The LaunchAgent is macOS; on
-  another system run `pnpm autolab daemon` under its supervisor.
+Everything is under `~/.mesh-autolab/`: `autolab.db` (tasks, experiments, the
+activity log), `logs/`, `worktrees/`, `sandbox/`, `pull-requests/`. Dead ends go
+to the brain's `product/lab-dead-ends.md`, committed there and not pushed.

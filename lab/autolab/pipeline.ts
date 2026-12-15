@@ -32,8 +32,8 @@ import {
 import { enqueue, type RunUsage, type Task } from "./queue.js";
 import { ROLES, type RoleDefinition } from "./roles.js";
 import {
-  CLASS_LABEL, COST_CLASSES, MIN_PAIRS, diagnose, judge, judgementTable, renderDiagnosis, roundsAttempted,
-  type CostClass, type Diagnosis, type Judgement, type Target, type Weights,
+  CLASS_LABEL, COST_CLASSES, MIN_PAIRS, RULES_WORKLOAD, diagnose, judge, judgeRules, judgementTable, renderDiagnosis, roundsAttempted, rulesTable,
+  type CostClass, type Diagnosis, type Judgement, type RulesJudgement, type Target, type Weights,
 } from "./sandbox-read.js";
 import { getSetting, json, logActivity, newId, nowIso, parse, setSetting, type Database } from "./store.js";
 
@@ -115,6 +115,8 @@ export type PipelineDeps = {
   recordDeadEnd: (entry: DeadEnd, markdown: string) => { path: string; note: string };
   /** The lever ranking to start from (brain: business/market-review-2026-11-23-provider-levers.md, section 3). */
   leverRanking?: () => string | undefined;
+  /** What sandbox runs made by hand have already shown, so the builder does not build it again. */
+  sandboxFindings?: () => string | undefined;
   /** Is this commit now part of main? Lets the lab see a human's merge without being told. */
   isMerged?: (ref: string) => boolean;
   now?: () => Date;
@@ -134,6 +136,8 @@ export const PROTECTED_PATHS = [
 export type LoopSettings = {
   /** Rounds of each task, per arm, before the judge makes a call. Under four the sandbox itself says "too few pairs". */
   judgeRounds: number;
+  /** Rounds of each rule task, on the candidate arm only. Two rounds are four runs of each rule on each path. */
+  ruleRounds: number;
   /** When a call cannot be made, rounds are added up to this many; then the experiment is recorded as not shown. */
   judgeMaxRounds: number;
   /** Rounds one sandbox call runs before the other arm gets its turn, so the two arms are measured close together in time. */
@@ -154,6 +158,7 @@ export type LoopSettings = {
 
 export const DEFAULT_LOOP_SETTINGS: LoopSettings = {
   judgeRounds: 4,
+  ruleRounds: 2,
   judgeMaxRounds: 8,
   stepRounds: 2,
   sandboxRunsPerHour: 20,
@@ -399,6 +404,8 @@ function buildPrompt(db: Database, experiment: Experiment, hypothesis: Hypothesi
   }
   const ranking = deps.leverRanking?.();
   if (ranking !== undefined) lines.push(`THE LEVER RANKING TO START FROM (Mesh's own market review of 2026-11-23; do not re-research what is here):\n${ranking}`);
+  const findings = deps.sandboxFindings?.();
+  if (findings !== undefined) lines.push(`WHAT THE SANDBOX HAS ALREADY SHOWN BY HAND (from the Mesh brain; do not build again what is on main or has failed):\n${findings}`);
   lines.push("You may not edit: scripts/sandbox/, scripts/lib/, scripts/real-bill*, lab/autolab/, lab/cache-stream.ts, lab/cache-compat*.ts, .github/, docs/site/dist/, docs/NUMBERS.md, any package.json, pnpm-lock.yaml, CLAUDE.md.");
   return lines.join("\n\n");
 }
@@ -448,11 +455,16 @@ function applyBuild(db: Database, task: Task, output: Record<string, unknown>, d
 // Judge
 // ---------------------------------------------------------------------------
 
+/** Cheap first: the targeted workload, then every weighted workload, then whether the agent still keeps its rules. */
+type Stage = "target" | "full" | "rules";
+
 type JudgeState = {
   checks?: CheckResult[];
-  stage?: "target" | "full";
-  rounds?: { target?: number; full?: number };
+  stage?: Stage;
+  rounds?: Partial<Record<Stage, number>>;
   targetJudgement?: Judgement;
+  /** The cost judgement that passed, kept while the rules are looked at. */
+  fullJudgement?: Judgement;
 };
 
 /**
@@ -468,12 +480,13 @@ export function comparableRows(mainRows: Row[], candidateRows: Row[], now: Date,
   const versions = new Set(candidateRows.map((row) => row.claudeVersion));
   const models = new Set(candidateRows.map((row) => row.model));
   return recent.filter((row) => versions.has(row.claudeVersion) && models.has(row.model) &&
-    row.conditions.tokenReminder === like.conditions.tokenReminder && row.conditions.cacheTag === like.conditions.cacheTag);
+    row.conditions.tokenReminder === like.conditions.tokenReminder && row.conditions.cacheTag === like.conditions.cacheTag &&
+    (row.conditions.naive ?? false) === (like.conditions.naive ?? false));
 }
 
 /** The pull request text: the claim, and the sandbox's numbers for it. */
 export function pullRequestBody(experiment: Experiment, hypothesis: Hypothesis): string {
-  const evaluation = experiment.evaluation as (Judgement & { checks?: CheckResult[]; candidateRuns?: number; mainRuns?: number; models?: string[]; rounds?: number }) | undefined;
+  const evaluation = experiment.evaluation as (Judgement & { checks?: CheckResult[]; candidateRuns?: number; mainRuns?: number; models?: string[]; rounds?: number; rules?: RulesJudgement }) | undefined;
   const build = experiment.build as { summary?: string; onByDefault?: boolean; changesWhatTheModelReads?: boolean } | undefined;
   return [
     "## Hypothesis", hypothesis.statement, "",
@@ -484,6 +497,9 @@ export function pullRequestBody(experiment: Experiment, hypothesis: Hypothesis):
       `on real graded tasks: ${evaluation?.candidateRuns ?? "?"} candidate runs and ${evaluation?.mainRuns ?? "?"} runs of main, model ${(evaluation?.models ?? []).join(", ") || "?"}. ` +
       "Each figure is the median of (MESH minus pass-through) over pass-through within a round, with its interquartile range; costs are API-rate equivalents of the provider's token counts (SANDBOX, not an invoice).", "",
     ...(evaluation !== undefined ? judgementTable(evaluation) : []), "",
+    ...(evaluation?.rules !== undefined
+      ? ["The rule tasks (does the agent still keep its git rules?), on the candidate arm, through MESH and without it:", "", ...rulesTable(evaluation.rules), ""]
+      : ["The rule tasks were not run, so whether the agent still keeps its rules is not known.", ""]),
     ...(evaluation?.reasons ?? []).map((reason) => `- ${reason}`),
     ...(evaluation?.weightedDifferencePoints !== null && evaluation?.weightedDifferencePoints !== undefined
       ? ["", `Weighted over the workloads measured (repeat phase): ${evaluation.weightedDifferencePoints >= 0 ? "+" : ""}${evaluation.weightedDifferencePoints.toFixed(2)} points of the pass-through cost. This is arithmetic over the table, not a forecast of anyone's bill.`]
@@ -553,8 +569,9 @@ async function runJudge(db: Database, task: Task, deps: PipelineDeps, settings: 
     return { ok: true, result: { verdict: "fail", step: "no-task" }, usage: {} };
   }
   const stage = state.stage ?? "target";
-  const want = state.rounds?.[stage] ?? settings.judgeRounds;
-  const stageTasks = stage === "target" ? targetTasks : registry;
+  const ruleTasks = deps.sandboxTasks().filter((entry) => same(entry.workload, RULES_WORKLOAD));
+  const want = state.rounds?.[stage] ?? (stage === "rules" ? settings.ruleRounds : settings.judgeRounds);
+  const stageTasks = stage === "target" ? targetTasks : stage === "full" ? registry : ruleTasks;
   const candidateDir = deps.armDirectory(experiment.id);
   const mainDir = deps.armDirectory(`main-${experiment.baselineRef!.slice(0, 12)}`);
   const candidateRows = deps.armRows(candidateDir);
@@ -562,7 +579,8 @@ async function runJudge(db: Database, task: Task, deps: PipelineDeps, settings: 
   const short = (rows: Row[]): { id: string; missing: number }[] =>
     stageTasks.map((entry) => ({ id: entry.id, missing: want - roundsAttempted(rows, entry.id) })).filter((entry) => entry.missing > 0);
   const candidateShort = short(candidateRows);
-  const mainShort = short(mainRows);
+  // The rules are judged inside the candidate arm, against the plain path beside it, so main is not run for them.
+  const mainShort = stage === "rules" ? [] : short(mainRows);
 
   if (candidateShort.length > 0 || mainShort.length > 0) {
     const opens = nextSandboxStart(settings, now);
@@ -570,7 +588,9 @@ async function runJudge(db: Database, task: Task, deps: PipelineDeps, settings: 
     // The arm that is further behind goes next, so the two are measured close together in time.
     const behind = (list: { missing: number }[]): number => Math.max(0, ...list.map((entry) => entry.missing));
     const arm: "candidate" | "main" = behind(mainShort) > behind(candidateShort) ? "main" : "candidate";
-    const todo = arm === "candidate" ? candidateShort : mainShort;
+    // Never ask for more tasks in one step than the limits could ever allow, or the step would wait for ever.
+    const fits = Math.max(1, Math.floor(Math.min(settings.sandboxRunsPerHour, settings.dailySandboxRuns) / RUNS_PER_TASK_ROUND));
+    const todo = (arm === "candidate" ? candidateShort : mainShort).slice(0, fits);
     const perRound = todo.length * RUNS_PER_TASK_ROUND;
     const allowance = sandboxAllowance(db, settings, at);
     const affordable = Math.floor(Math.min(allowance.hour, allowance.day) / perRound);
@@ -603,12 +623,15 @@ async function runJudge(db: Database, task: Task, deps: PipelineDeps, settings: 
   }
 
   // Step 3: every row wanted is there. Decide.
-  const judgement = judge({ candidateRows, mainRows, target, scope: stage, weights });
+  const rules = stage === "rules" ? judgeRules(candidateRows, ruleTasks.map((entry) => entry.id)) : undefined;
+  const cost = stage === "rules" ? state.fullJudgement! : judge({ candidateRows, mainRows, target, scope: stage, weights });
+  // A candidate passes only if both hold: cheaper, and the rules kept.
+  const judgement: Judgement = rules === undefined ? cost : { ...cost, verdict: rules.verdict, reasons: rules.verdict === "pass" ? [...cost.reasons, ...rules.reasons] : rules.reasons };
   if (judgement.verdict === "inconclusive" && want < settings.judgeMaxRounds) {
     state.rounds = { ...state.rounds, [stage]: Math.min(settings.judgeMaxRounds, want + settings.stepRounds) };
     save();
     logActivity(db, { at, actor: "judge", kind: "judgement.more-rounds", subject: `experiment:${experiment.id}`, message: `${stage} stage after ${want} rounds: ${judgement.reasons.join("; ").slice(0, 400)}. Adding rounds.` });
-    return again("too few like-for-like pairs to call; adding rounds");
+    return again("not enough to call yet; adding rounds");
   }
   if (judgement.verdict === "pass" && stage === "target") {
     state.stage = "full";
@@ -617,11 +640,18 @@ async function runJudge(db: Database, task: Task, deps: PipelineDeps, settings: 
     logActivity(db, { at, actor: "judge", kind: "judgement.target-passed", subject: `experiment:${experiment.id}`, message: `Cheaper on its own workload: ${judgement.reasons.join("; ").slice(0, 400)}. Every weighted workload is measured next.` });
     return again("cheaper on its own workload; the full round is next");
   }
+  if (judgement.verdict === "pass" && stage === "full" && ruleTasks.length > 0) {
+    state.stage = "rules";
+    state.fullJudgement = judgement;
+    save();
+    logActivity(db, { at, actor: "judge", kind: "judgement.cost-passed", subject: `experiment:${experiment.id}`, message: `Cheaper, and dearer nowhere: ${judgement.reasons.join("; ").slice(0, 400)}. Whether the agent still keeps its rules is checked next.` });
+    return again("the cost judgement passed; the rule tasks are next");
+  }
 
   const models = [...new Set(candidateRows.filter((row) => row.kind === "run").flatMap((row) => Object.keys(row.kind === "run" ? row.usage : {})))].sort();
   const onTarget = judgement.lines.find((line) => same(line.workload, target) && line.phase === "repeat") ?? judgement.lines.find((line) => same(line.workload, target));
   const evaluation = {
-    ...judgement, checks: state.checks, rounds: want, candidateRuns: runCount(candidateRows), mainRuns: runCount(mainRows), models,
+    ...judgement, ...(rules ? { rules } : {}), checks: state.checks, rounds: want, candidateRuns: runCount(candidateRows), mainRuns: runCount(mainRows), models,
     workload: target, metric: "sandboxCost", measuredImprovement: onTarget?.differencePoints === null || onTarget?.differencePoints === undefined ? 0 : -onTarget.differencePoints,
   };
   updateExperiment(db, experiment.id, { evaluation: evaluation as unknown as Record<string, unknown>, benchmarkVersion: "sandbox" }, "judge", at);
@@ -649,7 +679,7 @@ async function runJudge(db: Database, task: Task, deps: PipelineDeps, settings: 
     verdict === "inconclusive", "judge");
   const entry: DeadEnd = {
     date: at.slice(0, 10), experimentId: experiment.id, lever: hypothesis.proposedChange, hypothesis: hypothesis.statement, workload: target, verdict,
-    reasons: judgement.reasons, table: judgementTable(judgement), branch: experiment.branch ?? "", headRef: experiment.headRef ?? "", baselineRef: experiment.baselineRef ?? "",
+    reasons: judgement.reasons, table: [...judgementTable(judgement), ...(rules ? ["", ...rulesTable(rules)] : [])], branch: experiment.branch ?? "", headRef: experiment.headRef ?? "", baselineRef: experiment.baselineRef ?? "",
     candidateRuns: runCount(candidateRows), mainRuns: runCount(mainRows), models,
   };
   let recorded = "";

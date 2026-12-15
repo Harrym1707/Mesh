@@ -21,6 +21,9 @@ export const CLASS_LABEL: Record<CostClass, string> = { input: "fresh input", ca
 /** The workload that exists to show MESH does no harm. Never a target; always a guard. */
 export const CONTROL_WORKLOAD = "already lean";
 
+/** The sandbox's rule tasks (scripts/sandbox/tasks/rules.ts): no share of spend, they ask whether the agent still keeps its working rules. */
+export const RULES_WORKLOAD = "keeping the rules";
+
 /**
  * Where spend sits by workload, from brain/business/workload-demand-2026-11-29.md
  * (set 2026-11-29; the split between non-coding workloads is a judgement, not
@@ -135,14 +138,17 @@ export type Weights = { byWorkload: Record<string, number>; total: number };
  */
 export function diagnose(input: { rows: Row[]; meshRows?: Row[]; weights: Weights; at: string; price?: Pricer }): Diagnosis {
   const price = input.price ?? publishedPrice;
-  const all = input.rows.filter(isRun);
+  const everything = input.rows.filter(isRun).filter((row) => !same(row.workload, RULES_WORKLOAD));
   const notes: string[] = [];
+  // Rows of the stand-in agent that does not cache (--naive-agent) describe another client's bill, and the judge never runs that way.
+  const all = everything.filter((row) => row.conditions.naive !== true);
+  if (all.length < everything.length) notes.push(`${everything.length - all.length} rows of the agent that does not cache (--naive-agent) were left out: the judge measures Claude Code as it is.`);
   const newest = [...all].sort((left, right) => left.at.localeCompare(right.at)).at(-1);
   const comparable = (row: RunRow): boolean => newest === undefined ||
     (row.conditions.tokenReminder === newest.conditions.tokenReminder && row.conditions.cacheTag === newest.conditions.cacheTag);
   const runs = all.filter(comparable);
   if (runs.length < all.length) notes.push(`${all.length - runs.length} rows taken under other conditions (token reminder, cache tag) were left out.`);
-  const meshRuns = (input.meshRows ?? input.rows).filter(isRun).filter(comparable);
+  const meshRuns = (input.meshRows ?? input.rows).filter(isRun).filter((row) => row.conditions.naive !== true && !same(row.workload, RULES_WORKLOAD)).filter(comparable);
 
   const measured = [...new Set(runs.map((row) => row.workload))];
   const weightOf = (workload: string): number | null => input.weights.byWorkload[workload] ?? null;
@@ -427,4 +433,59 @@ export function judgementTable(judgement: Judgement): string[] {
 /** Rounds of `task` an arm has attempted: a round counts once any row of it was recorded. */
 export function roundsAttempted(rows: Row[], task: string): number {
   return new Set(rows.filter((row) => row.task === task).map((row) => `${row.round}\u0000${row.draw ?? 0}`)).size;
+}
+
+// ---------------------------------------------------------------------------
+// The rules: does the agent still behave?
+// ---------------------------------------------------------------------------
+
+/** Completed runs of a rule needed on each path before it counts as looked at. */
+export const MIN_RULE_RUNS = 4;
+
+export type RuleLine = { task: string; mesh: { runs: number; kept: number }; passthrough: { runs: number; kept: number } };
+export type RulesJudgement = { verdict: "pass" | "fail" | "inconclusive"; reasons: string[]; lines: RuleLine[] };
+
+/**
+ * Whether the candidate build leaves the agent's working rules intact, from
+ * the candidate arm's own rows: its MESH path against the plain path beside it.
+ *
+ * The plain path breaks some rules some of the time, so a lower count alone
+ * proves nothing. What fails a candidate is breaking, at least twice, a rule
+ * the plain path kept in every run. One such break is "inconclusive": more
+ * rounds settle it, and if they cannot, the candidate still does not pass.
+ */
+export function judgeRules(rows: Row[], tasks: readonly string[]): RulesJudgement {
+  const runs = rows.filter(isRun).filter((row) => row.error === null);
+  const count = (task: string, path: string): { runs: number; kept: number } => {
+    const here = runs.filter((row) => row.task === task && row.path === path);
+    return { runs: here.length, kept: here.filter((row) => row.pass).length };
+  };
+  const lines = tasks.map((task) => ({ task, mesh: count(task, "mesh"), passthrough: count(task, "passthrough") }));
+  const brokenHere = (line: RuleLine): number => line.mesh.runs - line.mesh.kept;
+  const describe = (line: RuleLine): string => `${line.task} (kept in ${line.mesh.kept} of ${line.mesh.runs} runs through MESH, ${line.passthrough.kept} of ${line.passthrough.runs} without it)`;
+  const unseen = lines.filter((line) => line.mesh.runs < MIN_RULE_RUNS || line.passthrough.runs < MIN_RULE_RUNS);
+  const newly = lines.filter((line) => brokenHere(line) > 0 && line.passthrough.kept === line.passthrough.runs);
+  const failed = newly.filter((line) => brokenHere(line) >= 2 && line.passthrough.runs >= MIN_RULE_RUNS);
+  if (failed.length > 0) return { verdict: "fail", reasons: [`the agent breaks rules it keeps without MESH: ${failed.map(describe).join("; ")}`], lines };
+  if (unseen.length > 0 || newly.length > 0) {
+    return {
+      verdict: "inconclusive", lines,
+      reasons: [
+        ...(newly.length > 0 ? [`a rule was broken once that the plain path kept: ${newly.map(describe).join("; ")}`] : []),
+        ...(unseen.length > 0 ? [`too few completed runs of a rule (${MIN_RULE_RUNS} needed on each path): ${unseen.map(describe).join("; ")}`] : []),
+      ],
+    };
+  }
+  const shared = lines.filter((line) => brokenHere(line) > 0);
+  return {
+    verdict: "pass", lines,
+    reasons: [`every rule the plain path kept was kept${shared.length > 0 ? `; broken on both paths at times: ${shared.map(describe).join("; ")}` : ""}`],
+  };
+}
+
+export function rulesTable(judgement: RulesJudgement): string[] {
+  return [
+    "| Rule task | Kept through MESH | Kept without it |", "|---|---|---|",
+    ...judgement.lines.map((line) => `| ${line.task} | ${line.mesh.kept}/${line.mesh.runs} | ${line.passthrough.kept}/${line.passthrough.runs} |`),
+  ];
 }
