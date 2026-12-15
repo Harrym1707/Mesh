@@ -26,7 +26,8 @@ same names and each cell's value: a number, a string, `true` or `false`, or an e
    before a `#VALUE!` that converting the other operand would give.
 9. Functions: `SUM`, `MIN`, `MAX` and `COUNT` take one or more arguments, each a value or a range such as `B2:C4` (either corner
    may come first). From a range, only numbers count: strings, `true`, `false` and empty cells in it are skipped. An argument that is not a range
-   is converted to a number by rule 5, also when it is the name of a single cell. An error in any argument or
+   is converted to a number by rule 5, also when it is the name of a single cell, and a `#VALUE!` from that conversion is that
+   argument's error, in its place among the others (the order of rule 8 is for operators only). An error in any argument or
    anywhere in a range is the result: the first one, going through the arguments from the left and through a range row by row.
    `COUNT` counts the numbers. `MIN` and `MAX` of no numbers are 0.
 10. `IF(test, a, b)` gives `a` when the test is `true` or a number other than 0, and `b` when it is `false`, 0 or an empty cell. A string as the test
