@@ -6,9 +6,10 @@
 export type BuiltInPath = "direct" | "passthrough" | "mesh";
 /**
  * A built-in path; a rival, another tool on the same tasks, named `rival:<name>` (see rivals/); or
- * MESH with extra levers switched on, named `mesh+<lever>[+<lever>]` (see mesh.ts).
+ * MESH with extra levers switched on, named `mesh+<lever>[+<lever>]` (see mesh.ts); or the
+ * pass-through with helper agents on another model, named `helpers:<model id>` (see helpers.ts).
  */
-export type PathName = BuiltInPath | `rival:${string}` | `mesh+${string}`;
+export type PathName = BuiltInPath | `rival:${string}` | `mesh+${string}` | `helpers:${string}`;
 export const ALL_PATHS: readonly BuiltInPath[] = ["direct", "passthrough", "mesh"];
 
 /** `first` is the run on a fresh working directory; `repeat` follows it at once, so the prompt cache is warm. */

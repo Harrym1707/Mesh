@@ -20,6 +20,7 @@ import {
   DEFAULT_RIVALS_DIR, RIVALS, findRival, isRivalPath, rivalNameOf, startRival,
   type RivalDefinition, type RivalIdentity, type RunningRival,
 } from "./rivals/index.js";
+import { helpersEnv, helpersModel, isHelpersPath } from "./helpers.js";
 import { startNaiveFront, type NaiveFront } from "./naive.js";
 import { identifyMesh, isVariantPath, readLedger, startMesh, variantLevers, type MeshTarget, type RunningMesh } from "./mesh.js";
 import { THEO_PATH, theoChoose, theoJudge } from "./theo.js";
@@ -93,7 +94,9 @@ export const RUN_USAGE = `Usage: corepack pnpm sandbox [options]
   --per-round N             how many tasks a weighted round draws (default ${DEFAULT_PER_ROUND})
   --seed N                  seed the weighted draw, to repeat a run's choice of tasks
   --paths direct,mesh       only these paths (default: direct,passthrough,mesh). A rival tool
-                            is a path too: rival:<name> (${RIVALS.map((rival) => rival.name).join(", ")})
+                            is a path too: rival:<name> (${RIVALS.map((rival) => rival.name).join(", ")}).
+                            helpers:<model id> is the pass-through with Claude Code's helper
+                            agents on that model
   --rounds N                how many rounds (default 1)
   --loop                    rounds for ever, until stopped
   --max-runs-per-hour N     default ${DEFAULT_MAX_RUNS_PER_HOUR}; a run is one task on one path in one phase
@@ -138,10 +141,11 @@ export function parseRunnerArgs(argv: string[]): RunnerOptions {
       const paths = value().split(",").map((path) => path.trim()).filter((path) => path !== "");
       for (const path of paths) {
         if (isRivalPath(path)) { findRival(rivalNameOf(path)); continue; } // fail now on a rival that does not exist
+        if (isHelpersPath(path)) { helpersModel(path); continue; } // and on something that is not a model id
         if (path === THEO_PATH) continue; // MESH with what Theo chooses after watching (see theo.ts)
         if (isVariantPath(path)) { variantLevers(path); continue; } // and on a lever that does not exist
         if (!(ALL_PATHS as readonly string[]).includes(path)) {
-          throw new Error(`No path is called ${path}. Paths: ${ALL_PATHS.join(", ")}, and rival:<name> for ${RIVALS.map((rival) => rival.name).join(", ")}, and mesh+<lever> for MESH with a lever switched on.`);
+          throw new Error(`No path is called ${path}. Paths: ${ALL_PATHS.join(", ")}, and rival:<name> for ${RIVALS.map((rival) => rival.name).join(", ")}, mesh+<lever> for MESH with a lever switched on, and helpers:<model id> for helper agents on another model.`);
         }
       }
       if (paths.length === 0) throw new Error("--paths needs at least one path.");
@@ -431,10 +435,11 @@ export async function runSandbox(options: RunnerOptions, cleanup: Cleanup, overr
   const proxy: { mesh: RunningMesh | null } = { mesh: null };
   // The proxy address goes into the child's environment only. Nothing here
   // writes ~/.claude/settings.json; the hash check below proves it.
-  if (options.paths.includes("passthrough")) {
+  if (options.paths.some((path) => path === "passthrough" || isHelpersPath(path))) {
     const port = await freePort();
     cleanup.passThrough = await startPassThrough(port, options.capture !== undefined ? { onExchange: captureTo(options.capture, "passthrough") } : {});
     pathEnv.passthrough = { ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ...proxyEnv };
+    for (const path of options.paths) if (isHelpersPath(path)) pathEnv[path] = { ...pathEnv.passthrough, ...helpersEnv(path) };
   }
   let behindMesh: string | undefined;
   if (options.capture !== undefined && options.paths.includes("mesh")) {
