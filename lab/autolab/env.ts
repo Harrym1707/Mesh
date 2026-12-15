@@ -1,22 +1,26 @@
 /**
  * The real outside world for the lab: git worktrees, the build and test
- * commands, the benchmark as a child process, and publishing a branch.
+ * commands, the sandbox as a child process, the brain's dead-ends page and
+ * publishing a branch.
  *
  * Everything long-running is a child process awaited without blocking, so a
- * worker's heartbeat keeps going while a test suite runs.
+ * worker's heartbeat keeps going while a test suite or a sandbox round runs.
  */
 
-import { execFile, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readRunsFile } from "../../scripts/sandbox/report.js";
+import { TASKS } from "../../scripts/sandbox/tasks/index.js";
+import type { Row } from "../../scripts/sandbox/types.js";
 import { createAgentRunner } from "./agent-runner.js";
 import type { Experiment } from "./knowledge.js";
-import type { BenchmarkResult, CheckResult, PipelineDeps } from "./pipeline.js";
+import type { CheckResult, PipelineDeps, SandboxResult } from "./pipeline.js";
 import { autolabHome } from "./store.js";
 
-/** The checkout this code runs from: the lab's trusted copy of the repository. */
+/** The checkout this code runs from: the lab's trusted copy of the repository, and of the sandbox. */
 export function labRoot(): string {
   return join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 }
@@ -40,6 +44,79 @@ async function prepared(root: string): Promise<{ ok: boolean; detail: string }> 
   if (!install.ok) return { ok: false, detail: `install: ${tail(install.output)}` };
   const build = await run("corepack", ["pnpm", "build"], root, 600_000);
   return build.ok ? { ok: true, detail: "" } : { ok: false, detail: `build: ${tail(build.output)}` };
+}
+
+/** Where the sandbox keeps the rows of runs made by hand (`corepack pnpm sandbox`). */
+export const handSandboxOut = (): string => process.env.MESH_SANDBOX_OUT ?? join(homedir(), ".mesh-sandbox");
+/** Where the lab keeps the rows of its own sandbox calls: one folder per arm. */
+export const labSandboxHome = (): string => join(autolabHome(), "sandbox");
+
+/** The knowledge base beside the product repository, or wherever MESH_BRAIN_DIR says. */
+export function brainDirectory(root: string = labRoot()): string | undefined {
+  const named = process.env.MESH_BRAIN_DIR;
+  if (named !== undefined && named !== "") return existsSync(named) ? named : undefined;
+  try {
+    const common = git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    const brain = join(dirname(common), "..", "brain");
+    return existsSync(join(brain, "INDEX.md")) ? brain : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export const DEAD_ENDS_PAGE = "product/lab-dead-ends.md";
+
+const DEAD_ENDS_HEADER = (date: string): string => `---
+title: Lab dead ends — levers the sandbox judged and did not pass
+updated: ${date}
+status: current
+sources:
+  - written by the lab's loop (lab/autolab, branch lab/autonomous-lab), one entry per failed experiment
+  - each entry names its experiment in the store ~/.mesh-autolab/autolab.db and the branch it was built on
+  - decisions/2026-11-29-lab-works-from-sandbox-results.md
+---
+
+# Lab dead ends
+
+Every lever the lab built and the sandbox did not pass, with the judge's
+numbers, so it is not tried again without new evidence. Each figure is the
+median of (MESH minus pass-through) over pass-through within a sandbox round,
+with its interquartile range and the number of like-for-like pairs; costs are
+API-rate equivalents of the provider's own token counts (SANDBOX, not an
+invoice). Older dead ends, from before the sandbox, are in
+[research-dead-ends.md](research-dead-ends.md).
+
+"Failed" means the sandbox showed no saving beyond the noise, a higher cost
+somewhere, or a lower pass rate. "Not shown" means it could not tell the
+candidate from main in the rounds allowed.
+`;
+
+/** Append one entry to the dead-ends page and commit that file alone in the brain. Returns where it went. */
+export function writeDeadEnd(directory: string | undefined, markdown: string, date: string, fallback: string): { path: string; note: string } {
+  if (directory === undefined) {
+    mkdirSync(dirname(fallback), { recursive: true });
+    writeFileSync(fallback, `${existsSync(fallback) ? readFileSync(fallback, "utf8") : ""}\n${markdown}`);
+    return { path: fallback, note: "the brain was not found, so the entry was kept in the lab's own folder; file it in the brain by hand" };
+  }
+  const path = join(directory, DEAD_ENDS_PAGE);
+  mkdirSync(dirname(path), { recursive: true });
+  const before = existsSync(path) ? readFileSync(path, "utf8") : DEAD_ENDS_HEADER(date);
+  writeFileSync(path, `${before.replace(/^updated: .*$/m, `updated: ${date}`).trimEnd()}\n\n${markdown}`);
+  try {
+    git(directory, ["add", "--", DEAD_ENDS_PAGE]);
+    git(directory, ["commit", "--quiet", "-m", `${date}: lab dead end recorded by the autolab judge`, "--", DEAD_ENDS_PAGE]);
+    return { path, note: "appended and committed in the brain (not pushed)" };
+  } catch (error) {
+    return { path, note: `appended; the commit in the brain did not go through (${error instanceof Error ? error.message.slice(0, 160) : String(error)})` };
+  }
+}
+
+function runsFiles(): { hand: string; arms: { name: string; file: string }[] } {
+  const home = labSandboxHome();
+  const arms = existsSync(home)
+    ? readdirSync(home).map((name) => ({ name, file: join(home, name, "runs.jsonl") })).filter((entry) => existsSync(entry.file))
+    : [];
+  return { hand: join(handSandboxOut(), "runs.jsonl"), arms };
 }
 
 export type RealEnvOptions = {
@@ -80,7 +157,6 @@ export function realDeps(options: RealEnvOptions = {}): PipelineDeps {
     headRef: (worktree) => git(worktree, ["rev-parse", "HEAD"]),
     isClean: (worktree) => git(worktree, ["status", "--porcelain"]) === "",
     changedFiles: (worktree, baselineRef) => git(worktree, ["diff", "--name-only", `${baselineRef}..HEAD`]).split("\n").filter((line) => line !== ""),
-    diff: (worktree, baselineRef) => git(worktree, ["diff", `${baselineRef}..HEAD`]).slice(0, 60_000),
 
     runChecks: async (worktree, heartbeat): Promise<CheckResult[]> => {
       const checks: CheckResult[] = [];
@@ -106,22 +182,95 @@ export function realDeps(options: RealEnvOptions = {}): PipelineDeps {
       if (!existsSync(marker)) {
         heartbeat();
         const ready = await prepared(checkout);
-        if (!ready.ok) throw new Error(`The baseline at ${ref} does not build: ${ready.detail}`);
+        if (!ready.ok) throw new Error(`Main at ${ref} does not build: ${ready.detail}`);
         writeFileSync(marker, new Date().toISOString());
       }
       return checkout;
     },
 
-    runBenchmark: async (target, config, heartbeat): Promise<BenchmarkResult> => {
-      heartbeat();
-      // The lab's own copy of the benchmark, pointed at the code in `target`.
-      const args = ["--import", "tsx", join(root, "lab/autolab/bench.ts"), "--root", target, ...(config ? ["--config", JSON.stringify(config)] : [])];
-      const result = await run(process.execPath, args, root, 900_000);
-      heartbeat();
-      if (!result.ok) throw new Error(`The benchmark failed against ${target}: ${tail(result.output)}`);
-      const line = result.output.split("\n").reverse().find((entry) => entry.startsWith("{"));
-      if (line === undefined) throw new Error(`The benchmark printed no result for ${target}.`);
-      return JSON.parse(line) as BenchmarkResult;
+    meshEntry: (checkout) => join(checkout, "packages/cli/src/main.ts"),
+
+    sandboxTasks: () => TASKS.map((task) => ({ id: task.id, workload: task.workload, weight: task.weight })),
+
+    sandboxStamp: () => {
+      const { hand, arms } = runsFiles();
+      return [hand, ...arms.map((entry) => entry.file)].map((file) => {
+        try { const stat = statSync(file); return `${file}:${stat.size}:${Math.round(stat.mtimeMs)}`; } catch { return `${file}:none`; }
+      }).join("|");
+    },
+
+    // The pass-through path costs the same whichever MESH build ran beside it, so
+    // the bill is read from every row there is. "What MESH does today" is read
+    // from the lab's own rows of main when it has any; otherwise from the newest
+    // build that was run by hand from a checkout (by convention, main).
+    sandboxRows: () => {
+      const { hand, arms } = runsFiles();
+      const handRows = readRunsFile(hand).rows;
+      const armRows = arms.map((entry) => ({ ...entry, rows: readRunsFile(entry.file).rows }));
+      const rows: Row[] = [...handRows, ...armRows.flatMap((entry) => entry.rows)];
+      const mains = armRows.filter((entry) => entry.name.startsWith("main-") && entry.rows.length > 0)
+        .sort((left, right) => (left.rows.at(-1)!.at).localeCompare(right.rows.at(-1)!.at));
+      let meshRows: Row[] = mains.at(-1)?.rows ?? [];
+      if (meshRows.length === 0) {
+        const checkouts = handRows.filter((row) => row.mesh.build.startsWith("checkout@"));
+        const newest = checkouts.at(-1)?.mesh.build;
+        meshRows = checkouts.filter((row) => row.mesh.build === newest);
+      }
+      return { rows, meshRows, sources: [hand, ...arms.map((entry) => entry.file)].filter((file) => existsSync(file)) };
+    },
+
+    armDirectory: (name) => join(labSandboxHome(), name),
+    armRows: (directory) => readRunsFile(join(directory, "runs.jsonl")).rows,
+
+    // The lab's own copy of the sandbox (this checkout's scripts/sandbox), pointed
+    // at the build under test. Real graded tasks, real model calls on the login.
+    // Two paths only: the plain pass-through and MESH, which is what the judge compares.
+    runSandbox: (request, heartbeat) => new Promise<SandboxResult>((resolve) => {
+      mkdirSync(request.out, { recursive: true, mode: 0o700 });
+      const args = [
+        "--import", "tsx", join(root, "scripts/sandbox/run.ts"),
+        "--mesh-bin", request.meshBin, "--tasks", request.tasks.join(","), "--paths", "passthrough,mesh",
+        "--rounds", String(request.rounds), "--model", request.model, "--max-runs-per-hour", String(request.maxRunsPerHour),
+        "--out", request.out, "--json",
+      ];
+      let output = "";
+      let settled = false;
+      const child = spawn(process.execPath, args, { cwd: root, env: process.env, stdio: ["ignore", "ignore", "pipe"] });
+      const beat = setInterval(heartbeat, 15_000);
+      const finish = (result: SandboxResult): void => {
+        if (settled) return;
+        settled = true;
+        clearInterval(beat);
+        resolve(result);
+      };
+      child.stderr.on("data", (chunk: Buffer) => { output = `${output}${chunk.toString("utf8")}`.slice(-8_000); });
+      child.on("error", (error) => finish({ stopped: "failed", message: `the sandbox could not be started: ${error.message}` }));
+      child.on("close", (code) => {
+        // The sandbox's own exit codes: 0 finished, 2 stopped at the usage limit, 1 anything else.
+        if (code === 0) { finish({ stopped: "finished", message: "" }); return; }
+        if (code === 2) {
+          const limit = readRunsFile(join(request.out, "runs.jsonl")).rows.filter((row) => row.kind === "limit").at(-1);
+          finish({ stopped: "limit", message: limit?.kind === "limit" ? limit.message : "the login reached its usage limit", ...(limit?.kind === "limit" && limit.resetsAt ? { resetsAt: limit.resetsAt } : {}) });
+          return;
+        }
+        finish({ stopped: "failed", message: `the sandbox exited with code ${code}: ${tail(output, 8)}` });
+      });
+    }),
+
+    recordDeadEnd: (entry, markdown) => writeDeadEnd(brainDirectory(root), markdown, entry.date, join(home, "dead-ends.md")),
+
+    leverRanking: () => {
+      const brain = brainDirectory(root);
+      if (brain === undefined) return undefined;
+      try {
+        const text = readFileSync(join(brain, "business/market-review-2026-11-23-provider-levers.md"), "utf8");
+        const start = text.indexOf("## 3. The size of each prize");
+        if (start < 0) return undefined;
+        const end = text.indexOf("\n## ", start + 4);
+        return text.slice(start, end < 0 ? undefined : end).slice(0, 10_000);
+      } catch {
+        return undefined;
+      }
     },
 
     publish: (experiment: Experiment, body: string) => {
@@ -144,7 +293,7 @@ export function realDeps(options: RealEnvOptions = {}): PipelineDeps {
         const number = Number(/\/pull\/(\d+)/.exec(created)?.[1]);
         return { pushed: true, prUrl: created, ...(Number.isFinite(number) ? { prNumber: number } : {}), bodyPath, note: `pull request opened: ${created}` };
       } catch {
-        return { pushed: true, compareUrl, bodyPath, note: `branch pushed; the GitHub CLI is not signed in, so the pull request is not opened. Text is in ${bodyPath}; open it at ${compareUrl}` };
+        return { pushed: true, compareUrl, bodyPath, note: `branch pushed for the Command Center; the GitHub CLI is not signed in, so the pull request is not opened. Its text is in ${bodyPath}; open it at ${compareUrl}` };
       }
     },
 
@@ -156,29 +305,6 @@ export function realDeps(options: RealEnvOptions = {}): PipelineDeps {
       } catch {
         return false;
       }
-    },
-
-    // Content-blind signals from this machine's own Mesh ledger, when there is one:
-    // counts and provider-reported token figures only, never a prompt or a response.
-    productionSignals: () => {
-      const directory = join(homedir(), ".mesh", "ledger");
-      if (!existsSync(directory)) return undefined;
-      let requests = 0, failed = 0, retries = 0, read = 0, input = 0;
-      for (const file of readdirSync(directory).filter((name) => name.endsWith(".jsonl") && !name.endsWith(".features.jsonl"))) {
-        const lines = readFileSync(join(directory, file), "utf8").trim().split("\n").slice(-500);
-        for (const line of lines) {
-          try {
-            const event = (JSON.parse(line) as { event?: Record<string, unknown> }).event ?? {};
-            requests += 1;
-            if (event.status === "failed") failed += 1;
-            if (event.duplicateOfRequestId !== undefined) retries += 1;
-            read += Number(event.cachedInputTokens ?? 0);
-            input += Number(event.inputTokens ?? 0) || Number(event.cachedInputTokens ?? 0) + Number(event.uncachedInputTokens ?? 0) + Number(event.cacheWriteInputTokens ?? 0);
-          } catch { /* a malformed line is skipped */ }
-        }
-      }
-      if (requests === 0) return undefined;
-      return { requests, failureRate: failed / requests, retryRate: retries / requests, cacheReadShare: input === 0 ? 0 : read / input };
     },
   };
 }

@@ -225,6 +225,32 @@ export function fail(
 }
 
 /**
+ * Put a running task back in the queue to run no earlier than `runAfter`,
+ * without spending one of its attempts. For work that cannot go on yet through
+ * no fault of its own: the login is at its usage limit, the hour's sandbox
+ * runs are used up, or a long job has more steps to do.
+ */
+export function defer(
+  db: Database,
+  taskId: string,
+  workerId: string,
+  runAfter: string,
+  reason: string,
+  options: { usage?: RunUsage; at?: string } = {},
+): boolean {
+  const at = options.at ?? nowIso();
+  return transaction(db, () => {
+    const task = getTask(db, taskId);
+    if (task === undefined || task.status !== "running" || task.claimedBy !== workerId) return false;
+    db.prepare("UPDATE tasks SET status = 'queued', attempts = ?, error = ?, run_after = ?, claimed_by = NULL, heartbeat_at = NULL, updated_at = ? WHERE id = ?")
+      .run(Math.max(0, task.attempts - 1), reason.slice(0, 4_000), runAfter, at, taskId);
+    closeRun(db, taskId, "deferred", at, options.usage ?? {}, reason.slice(0, 4_000));
+    logActivity(db, { at, actor: task.role, kind: "task.deferred", subject: `task:${taskId}`, message: `${task.kind} put back until ${runAfter}: ${reason.slice(0, 300)}` });
+    return true;
+  });
+}
+
+/**
  * Find running tasks whose worker has gone quiet (no heartbeat for
  * `silenceSeconds`) or that have outrun their own timeout, and put them back
  * through `fail`. This is how a crashed worker or a killed process is survived.

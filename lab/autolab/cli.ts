@@ -1,28 +1,29 @@
 /**
- * `pnpm autolab <command>` - operate the autonomous lab.
+ * `pnpm autolab <command>` - operate the lab's loop.
  *
- *   status              what the store says: orchestrator, queue, spend, knowledge
- *   daemon [--once]     the orchestrator loop (normally run by the LaunchAgent)
- *   work --roles a,b    one worker: claim one task, run it, exit
- *   install | uninstall the LaunchAgent that keeps the daemon running
- *   dashboard [--port]  the local dashboard
- *   pause | resume      stop / allow starting new work
- *   config key=value    change a limit (dailyBudgetUsd, dailyAgentRuns, maxWorkers, ...)
- *   scout "<focus>"     queue a scouting task on a focus area of your choosing
- *   bench [--root dir]  run the fixed benchmark against a checkout
- *   log [n]             the last n lines of the activity log
+ *   status               what the store says: orchestrator, queue, limits, experiments
+ *   diagnose             read the sandbox's rows now and print where the cost sits (no model call)
+ *   propose              queue a lever of your choosing: --workload "<name>" "<the lever>" [--expect N]
+ *   daemon [--once]      the orchestrator loop (normally run by the LaunchAgent)
+ *   work --roles a,b     one worker: claim one task, run it, exit
+ *   install | uninstall  the LaunchAgent that keeps the daemon running
+ *   dashboard [--port]   the local dashboard
+ *   pause | resume       stop / allow starting new work
+ *   release-hold         lift a usage-limit hold early (only when you know the limit has lifted)
+ *   config key=value     change a limit (dailyAgentRuns, sandboxRunsPerHour, sandboxFromHour, ...)
+ *   log [n]              the last n lines of the activity log
  */
 
 import { execFileSync } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
-import { runBenchmarkAgainst } from "./bench.js";
 import { daemonPid, installLaunchAgent, LAUNCH_LABEL, launchAgentInstalled, plistPath, runDaemon, runWorker } from "./daemon.js";
 import { dashboardData, serveDashboard } from "./dashboard.js";
-import { labRoot } from "./env.js";
+import { labRoot, realDeps } from "./env.js";
 import { DEFAULT_CONFIG, loadConfig, orchestratorState, saveConfig, type OrchestratorConfig } from "./orchestrator.js";
-import { enqueue } from "./queue.js";
+import { proposeLever } from "./pipeline.js";
 import { ROLES, ROLE_IDS, type RoleId } from "./roles.js";
-import { autolabHome, logActivity, openStore } from "./store.js";
+import { diagnose, renderDiagnosis } from "./sandbox-read.js";
+import { autolabHome, logActivity, openStore, setSetting } from "./store.js";
 
 const [command, ...rest] = process.argv.slice(2);
 const flag = (name: string): string | undefined => {
@@ -41,14 +42,41 @@ async function main(): Promise<void> {
       const data = dashboardData(db) as Record<string, any>;
       const state = orchestratorState(db);
       const pid = daemonPid();
-      console.log(`Autonomous lab — store ${autolabHome()}/autolab.db, code ${labRoot()}`);
+      console.log(`Lab loop — store ${autolabHome()}/autolab.db, code ${labRoot()}`);
       console.log(`Orchestrator: ${pid !== undefined ? `process ${pid} is running` : "no daemon process"}; last tick ${state.lastTick ?? "never"}${state.alive ? "" : " (stale)"}; LaunchAgent ${launchAgentInstalled() ? "installed" : "not installed"}${state.config.paused ? "; PAUSED" : ""}`);
+      if (state.hold !== undefined) console.log(`HOLDING until ${state.hold.until}: ${state.hold.reason}`);
       console.log(`Queue: ${state.queue.queued} queued, ${state.queue.running} running, ${state.queue.succeeded} succeeded, ${state.queue.dead} dead, ${state.queue.cancelled} cancelled`);
-      console.log(`Spend today: $${state.spend.usd.toFixed(2)} of $${state.config.dailyBudgetUsd.toFixed(2)} in ${state.spend.runs} runs${state.heldBack ? ` — held: ${state.heldBack}` : ""}`);
-      console.log(`Findings: ${JSON.stringify(data.research.byStatus)}  Hypotheses: ${JSON.stringify(data.hypotheses.byStatus)}`);
-      console.log(`Experiments: ${JSON.stringify(data.experiments.byStatus)}  Implementations: ${JSON.stringify(data.engineering.byStatus)}`);
-      console.log(`Validated optimisations: ${data.performance.validatedThisWeek} this week, ${data.performance.validatedTotal} in total; ${data.performance.awaitingApproval} awaiting approval`);
-      for (const worker of data.workforce) console.log(`  ${String(worker.role).padEnd(11)} ${String(worker.state).padEnd(7)} ${worker.succeeded}/${worker.runs} runs  $${Number(worker.spentUsd).toFixed(2)}  ${worker.assignment ?? ""}`);
+      console.log(`Agent spend today: $${state.spend.usd.toFixed(2)} of $${state.config.dailyBudgetUsd.toFixed(2)}${state.heldBack ? ` — held: ${state.heldBack}` : ""}`);
+      console.log(`Sandbox runs by the lab: ${state.sandbox.usedHour} in the last hour of ${state.config.sandboxRunsPerHour}, ${state.sandbox.usedDay} in the last day of ${state.config.dailySandboxRuns}; rounds may start ${state.config.sandboxFromHour === state.config.sandboxToHour ? "at any time" : `between ${state.config.sandboxFromHour}:00 and ${state.config.sandboxToHour}:00`}`);
+      const top = data.diagnosis?.targets?.[0];
+      console.log(`Diagnosis: ${data.diagnosis ? `${data.diagnosis.runs} sandbox runs read at ${data.diagnosis.at}${top ? `; heaviest bucket ${top.bucket} on "${top.workload}"` : "; no target"}` : "none yet"}`);
+      console.log(`Experiments: ${JSON.stringify(data.experiments.byStatus)}  Pull requests: ${JSON.stringify(data.engineering.byStatus)}${state.idle ? `  Idle: ${state.idle}` : ""}`);
+      console.log(`Validated optimisations: ${data.performance.validatedThisWeek} this week, ${data.performance.validatedTotal} in total; ${data.performance.awaitingApproval} awaiting the Command Center`);
+      for (const worker of data.workforce) console.log(`  ${String(worker.role).padEnd(9)} ${String(worker.state).padEnd(7)} ${worker.succeeded}/${worker.runs} runs  $${Number(worker.spentUsd).toFixed(2)}  ${worker.assignment ?? ""}`);
+      break;
+    }
+    case "diagnose": {
+      // Reads rows only. It runs no model and no sandbox round, and does not touch the store.
+      const deps = realDeps();
+      const { rows, meshRows, sources } = deps.sandboxRows();
+      const tasks = deps.sandboxTasks();
+      const byWorkload: Record<string, number> = {};
+      for (const task of tasks) byWorkload[task.workload] = (byWorkload[task.workload] ?? 0) + task.weight;
+      const diagnosis = diagnose({ rows, meshRows, weights: { byWorkload, total: tasks.reduce((sum, task) => sum + task.weight, 0) }, at: new Date().toISOString() });
+      console.log(rest.includes("--json") ? JSON.stringify(diagnosis, null, 2) : `${renderDiagnosis(diagnosis)}\n\nRead from: ${sources.join(", ") || "no runs file found"}`);
+      break;
+    }
+    case "propose": {
+      const workload = flag("--workload");
+      const expect = flag("--expect");
+      const skip = new Set([workload, expect, "--workload", "--expect"]);
+      const lever = rest.filter((word) => !skip.has(word)).join(" ").trim();
+      const known = [...new Set(realDeps().sandboxTasks().filter((task) => task.weight > 0).map((task) => task.workload))];
+      if (workload === undefined || lever === "" || !known.includes(workload)) {
+        throw new Error(`Usage: autolab propose --workload "<workload>" "<the lever to build>" [--expect <percent>]\nWorkloads the sandbox can judge: ${known.join(", ")}`);
+      }
+      const hypothesis = proposeLever(openStore(), { workload, lever, ...(expect !== undefined && Number(expect) > 0 ? { expectedSavingPercent: Number(expect) } : {}) });
+      console.log(`Queued as ${hypothesis.id}. It is built and judged when no other experiment is open and the loop is not paused.`);
       break;
     }
     case "daemon":
@@ -81,7 +109,7 @@ async function main(): Promise<void> {
     }
     case "dashboard": {
       const { url } = await serveDashboard(openStore(), Number(flag("--port") ?? 8797));
-      console.log(`Autonomous lab dashboard: ${url}  (Ctrl+C to stop)`);
+      console.log(`Lab dashboard: ${url}  (Ctrl+C to stop)`);
       await new Promise(() => { /* serve until interrupted */ });
       break;
     }
@@ -91,35 +119,25 @@ async function main(): Promise<void> {
       console.log(command === "pause" ? "Paused: no new work is started; running tasks finish." : "Resumed.");
       break;
     }
+    case "release-hold": {
+      const db = openStore();
+      setSetting(db, "hold", "null");
+      logActivity(db, { actor: "human", kind: "hold.released", message: "The usage-limit hold was lifted by hand." });
+      console.log("Hold lifted.");
+      break;
+    }
     case "config": {
       const db = openStore();
       const update: Record<string, unknown> = {};
       for (const pair of rest) {
         const [key, value] = pair.split("=");
         if (key === undefined || value === undefined || !(key in DEFAULT_CONFIG)) throw new Error(`Unknown setting "${pair}". Settings: ${Object.keys(DEFAULT_CONFIG).join(", ")}`);
-        update[key] = value === "true" ? true : value === "false" ? false : Number(value);
-        if (typeof update[key] === "number" && !Number.isFinite(update[key] as number)) throw new Error(`"${pair}" is not a number.`);
+        const kind = typeof DEFAULT_CONFIG[key as keyof OrchestratorConfig];
+        update[key] = kind === "string" ? value : kind === "boolean" ? value === "true" : Number(value);
+        if (kind === "number" && !Number.isFinite(update[key] as number)) throw new Error(`"${pair}" is not a number.`);
       }
       const config = Object.keys(update).length > 0 ? saveConfig(db, update as Partial<OrchestratorConfig>) : loadConfig(db);
       console.log(JSON.stringify(config, null, 2));
-      break;
-    }
-    case "scout": {
-      const focus = rest.join(" ").trim();
-      if (focus === "") throw new Error('Give a focus area: autolab scout "prompt cache hit rate for RAG"');
-      const { task, created } = enqueue(openStore(), {
-        kind: "scout.discover", role: "scout", title: `Scout: ${focus.slice(0, 90)}`, payload: { focus }, priority: 80, dedupeKey: `scout:${focus.slice(0, 80)}`,
-        budgetUsd: ROLES.scout.budgetUsd, timeoutSeconds: ROLES.scout.timeoutSeconds, maxAttempts: ROLES.scout.maxAttempts, actor: "human",
-      });
-      console.log(created ? `Queued ${task.id}.` : `Already queued as ${task.id}.`);
-      break;
-    }
-    case "bench": {
-      const result = await runBenchmarkAgainst(flag("--root") ?? labRoot());
-      console.log(`Benchmark ${result.version} [${result.basis}] against ${result.gitRef}`);
-      for (const entry of result.workloads) {
-        console.log(`  ${entry.workload.padEnd(22)} cost/task ${String(Math.round(entry.costUnits / entry.tasks)).padStart(8)}  calls/task ${(entry.apiCalls / entry.tasks).toFixed(1).padStart(5)}  cache reads ${(entry.cacheReadShare * 100).toFixed(0).padStart(3)}%  cache safe ${entry.cacheSafe ? "yes" : "NO"}`);
-      }
       break;
     }
     case "log": {
@@ -128,7 +146,7 @@ async function main(): Promise<void> {
       break;
     }
     default:
-      console.log("Usage: autolab <status|daemon|work|install|uninstall|dashboard|pause|resume|config|scout|bench|log>");
+      console.log("Usage: autolab <status|diagnose|propose|daemon|work|install|uninstall|dashboard|pause|resume|release-hold|config|log>");
       process.exitCode = command === undefined ? 0 : 1;
   }
 }

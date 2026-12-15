@@ -274,6 +274,26 @@ export function listHypotheses(db: Database, status?: Hypothesis["status"]): Hyp
   return rows.map(toHypothesis);
 }
 
+/** Fill in what a hypothesis turned out to be once its lever was chosen and built. */
+export function describeHypothesis(
+  db: Database,
+  id: string,
+  update: { statement?: string; proposedChange?: string; expectedBenefits?: string; expectedRisks?: string; threshold?: number },
+  actor: string,
+  at: string = nowIso(),
+): Hypothesis {
+  const before = getHypothesis(db, id);
+  if (before === undefined) throw new Error(`No hypothesis ${id}.`);
+  db.prepare("UPDATE hypotheses SET statement = ?, proposed_change = ?, expected_benefits = ?, expected_risks = ?, threshold = ?, updated_at = ? WHERE id = ?").run(
+    update.statement ?? before.statement, update.proposedChange ?? before.proposedChange, update.expectedBenefits ?? before.expectedBenefits ?? null,
+    update.expectedRisks ?? before.expectedRisks ?? null, update.threshold ?? before.threshold, at, id,
+  );
+  const after = getHypothesis(db, id)!;
+  index(db, "hypothesis", id, `${after.statement}\n${after.proposedChange}`);
+  logActivity(db, { at, actor, kind: "hypothesis.described", subject: `hypothesis:${id}`, message: after.statement });
+  return after;
+}
+
 export function setHypothesisStatus(db: Database, id: string, status: Hypothesis["status"], actor: string, at: string = nowIso()): void {
   db.prepare("UPDATE hypotheses SET status = ?, updated_at = ? WHERE id = ?").run(status, at, id);
   logActivity(db, { at, actor, kind: `hypothesis.${status}`, subject: `hypothesis:${id}`, message: getHypothesis(db, id)?.statement ?? id });
@@ -351,7 +371,7 @@ export function listExperiments(db: Database, status?: ExperimentStatus): Experi
 }
 
 const EXPERIMENT_COLUMNS: Record<string, string> = {
-  baselineRef: "baseline_ref", branch: "branch", worktree: "worktree", headRef: "head_ref", benchmarkVersion: "benchmark_version",
+  title: "title", baselineRef: "baseline_ref", branch: "branch", worktree: "worktree", headRef: "head_ref", benchmarkVersion: "benchmark_version",
   build: "build", results: "results", evaluation: "evaluation", redTeam: "red_team", status: "status",
   failureReason: "failure_reason", lessons: "lessons", retryJustified: "retry_justified",
 };

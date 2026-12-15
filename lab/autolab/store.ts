@@ -230,6 +230,18 @@ const MIGRATIONS: string[] = [
 
   CREATE VIRTUAL TABLE knowledge_fts USING fts5(kind UNINDEXED, ref UNINDEXED, text);
   `,
+  // 2 (2026-11-29): the lab works from sandbox results. The scout, researcher,
+  // designer, builder, red-team, evaluator and maintainer roles are retired.
+  // Work of theirs that was still waiting is cancelled, not deleted, and
+  // hypotheses written for the simulated bench are set aside, so the record
+  // stays. Findings and experiments are untouched.
+  `
+  UPDATE tasks SET status = 'cancelled', error = 'role retired 2026-11-29: the lab now works from sandbox results',
+      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE status = 'queued' AND role IN ('scout', 'researcher', 'designer', 'builder', 'red-team', 'evaluator', 'maintainer');
+  UPDATE hypotheses SET status = 'abandoned', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE status IN ('proposed', 'scheduled') AND metric != 'sandboxCost';
+  `,
 ];
 
 /** Open (and if needed create and migrate) the lab's database. */

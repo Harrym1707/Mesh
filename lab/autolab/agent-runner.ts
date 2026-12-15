@@ -13,6 +13,7 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { detectLimit } from "../../scripts/sandbox/usage.js";
 import type { AgentResult } from "./pipeline.js";
 import type { Task } from "./queue.js";
 import type { RoleDefinition } from "./roles.js";
@@ -43,6 +44,22 @@ export function agentArguments(role: RoleDefinition, options: { model?: string }
   ];
 }
 
+/**
+ * The login's usage-limit message, if that is why the agent did no work. The
+ * CLI has returned it two ways: as an error result (HTTP 429), and as an
+ * ordinary "success" whose only text is "You've hit your session limit ·
+ * resets 1am (Europe/London)" with no structured answer. Both are a stop for
+ * the whole lab, never a reason to try again.
+ */
+export function usageLimitOf(answer: { is_error?: boolean; result?: string; structured_output?: unknown; api_error_status?: number } | undefined): string | undefined {
+  if (answer === undefined) return undefined;
+  const asError = detectLimit(answer as Record<string, unknown>);
+  if (asError !== null) return asError;
+  const text = typeof answer.result === "string" ? answer.result : "";
+  if (answer.structured_output === undefined && text.length < 400 && /\b(hit|reached)\s+your\b.{0,40}\blimit\b/i.test(text)) return text;
+  return undefined;
+}
+
 type AgentJson = {
   is_error?: boolean;
   subtype?: string;
@@ -51,6 +68,7 @@ type AgentJson = {
   total_cost_usd?: number;
   usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
   permission_denials?: unknown[];
+  api_error_status?: number;
 };
 
 function parseAnswer(stdout: string): AgentJson | undefined {
@@ -126,6 +144,11 @@ export function createAgentRunner(options: AgentRunnerOptions = {}): (
       }
       if (answer === undefined) {
         finish({ ok: false, error: `the agent exited with code ${code} and no readable answer: ${stderr.slice(-400) || stdout.slice(-400)}`, retryable: true, usage });
+        return;
+      }
+      const limit = usageLimitOf(answer);
+      if (limit !== undefined) {
+        finish({ ok: false, error: `the login is at its usage limit: ${limit.slice(0, 300)}`, retryable: true, usage, limit });
         return;
       }
       if (answer.is_error === true || answer.subtype !== "success") {

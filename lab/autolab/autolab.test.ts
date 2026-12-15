@@ -1,22 +1,27 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import type { PathName, Phase, Row, RunRow, TokenClasses } from "../../scripts/sandbox/types.js";
+import { publishedPrice } from "../../scripts/sandbox/usage.js";
+import { agentArguments, usageLimitOf } from "./agent-runner.js";
+import { dashboardData, validatedOptimisations, weekOf } from "./dashboard.js";
+import { writeDeadEnd } from "./env.js";
 import {
-  findDuplicateFinding, getExperiment, hypothesisProblems, listExperiments, listFindings, listHypotheses, recall, recallText,
-  recordFinding, similarity, type Experiment,
+  findDuplicateFinding, getHypothesis, hypothesisProblems, listExperiments, listFindings, listHypotheses, recall, recallText,
+  recordFinding, similarity,
 } from "./knowledge.js";
 import { DEFAULT_CONFIG, loadConfig, orchestratorState, saveConfig, startableRoles, tick, workOnce } from "./orchestrator.js";
 import {
-  BENCHMARK_METRICS, FOCUS_AREAS, evaluate, generateWork, pullRequestBody,
-  type AgentResult, type BenchmarkResult, type PipelineDeps,
+  PROTECTED_PATHS, activeHold, comparableRows, generateWork, latestDiagnosis, nextSandboxStart, proposeLever, sandboxAllowance, setHold,
+  type AgentResult, type CheckResult, type DeadEnd, type PipelineDeps, type SandboxRequest, type SandboxResult,
 } from "./pipeline.js";
-import { backoffSeconds, claim, complete, enqueue, fail, getTask, heartbeat, listTasks, queueCounts, reapStalled, spendToday } from "./queue.js";
-import { ROLES, ROLE_IDS, roleForKind, type RoleDefinition, type RoleId } from "./roles.js";
+import { backoffSeconds, claim, complete, defer, enqueue, fail, getTask, heartbeat, listTasks, queueCounts, reapStalled, spendToday } from "./queue.js";
+import { ROLES, ROLE_IDS, roleForKind, type RoleId } from "./roles.js";
+import { CONTROL_WORKLOAD, MIN_PAIRS, costByClass, diagnose, effectOf, judge, renderDiagnosis, roundsAttempted, type Weights } from "./sandbox-read.js";
 import { openStore, sqliteAvailable, type Database } from "./store.js";
-import { agentArguments } from "./agent-runner.js";
-import { dashboardData, validatedOptimisations, weekOf } from "./dashboard.js";
 
+const BENCHMARK_METRICS = ["billedCostPerTask"] as const;
 const T0 = "2026-11-24T09:00:00.000Z";
 const later = (seconds: number): string => new Date(Date.parse(T0) + seconds * 1000).toISOString();
 const memory = (): Database => openStore(":memory:");
@@ -182,458 +187,721 @@ describe.skipIf(!sqliteAvailable())("the knowledge engine", () => {
 });
 
 // ---------------------------------------------------------------------------
-// The whole loop, with stand-ins for the agents, git and the benchmark
+// Sandbox rows, made up for these tests. No model is called anywhere in this file.
 // ---------------------------------------------------------------------------
 
-type Script = Partial<Record<RoleId, (prompt: string) => Record<string, unknown> | Error>>;
+const MODEL = "claude-haiku-4-5";
+const BASE = "base00000000000000000000";
+const REGISTRY = [
+  { id: "coding-fix", workload: "coding agent", weight: 25 },
+  { id: "doc-qa", workload: "document Q&A", weight: 12 },
+  { id: "lean-control", workload: "already lean", weight: 6 },
+];
+const WEIGHTS: Weights = { byWorkload: { "coding agent": 25, "document Q&A": 12, "already lean": 6 }, total: 43 };
+const none = { cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
 
-function bench(costs: Record<string, number>, overrides: Partial<BenchmarkResult["workloads"][number]> = {}, version = "v1"): BenchmarkResult {
+/** What one run of a workload is billed for on the plain path, by phase. */
+const SHAPE: Record<string, Record<Phase, TokenClasses>> = {
+  "coding agent": {
+    first: { input: 1_000, output: 800, cacheRead: 0, cacheWrite5m: 200_000, cacheWrite1h: 0 },
+    repeat: { input: 1_000, output: 800, cacheRead: 200_000, cacheWrite5m: 0, cacheWrite1h: 0 },
+  },
+  "document Q&A": { first: { input: 30_000, output: 300, ...none }, repeat: { input: 30_000, output: 300, ...none } },
+  "already lean": { first: { input: 400, output: 100, ...none }, repeat: { input: 400, output: 100, ...none } },
+};
+
+let serial = 0;
+
+function runRow(input: {
+  task: string; workload: string; round: string; path: PathName; phase: Phase;
+  factor?: number; pass?: boolean; at?: string; build?: string; claudeVersion?: string; tokenReminder?: "natural" | "off";
+}): RunRow {
+  const base = SHAPE[input.workload]![input.phase];
+  const factor = input.factor ?? 1;
+  const tokens: TokenClasses = {
+    input: Math.round(base.input * factor), output: base.output, cacheRead: Math.round(base.cacheRead * factor),
+    cacheWrite5m: Math.round(base.cacheWrite5m * factor), cacheWrite1h: 0,
+  };
+  const usd = publishedPrice(MODEL, tokens);
+  if (usd === null) throw new Error("the test model has no published price");
+  serial += 1;
   return {
-    version, basis: "SIMULATOR", gitRef: "ref",
-    workloads: Object.entries(costs).map(([workload, costUnits]) => ({
-      workload, tasks: 10, apiCalls: 50, inputTokens: 100_000, outputTokens: 5_000, costUnits, cacheReadShare: 0.5,
-      cacheSafe: true, errorRate: 0, retryRate: 0, ...overrides,
-    })),
+    schema: 2, kind: "run", at: input.at ?? new Date(Date.parse(T0) + serial * 1000).toISOString(), round: input.round, draw: 1,
+    task: input.task, workload: input.workload, path: input.path, phase: input.phase, model: MODEL, claudeVersion: input.claudeVersion ?? "2.0.0",
+    mesh: { version: "0.0.0", build: input.build ?? "dev", bin: "/x/main.ts", policy: "default" },
+    conditions: { tokenReminder: input.tokenReminder ?? "natural", cacheTag: true },
+    usage: { [MODEL]: { ...tokens, usd } }, costUsd: usd, turns: 3, durationMs: 1_000, pass: input.pass ?? true, detail: "", error: null,
+    ...(input.path === "mesh" ? { meshLedger: { requests: 3, levers: factor < 1 ? { "test-lever": 3 } : {} } } : {}),
   };
 }
 
-function world(script: Script, options: {
-  baseline?: BenchmarkResult; experiment?: BenchmarkResult; changed?: string[]; clean?: boolean; checksOk?: boolean; prUrl?: string;
-} = {}): { deps: PipelineDeps; prompts: { role: RoleId; prompt: string; cwd: string }[]; published: Experiment[] } {
-  const prompts: { role: RoleId; prompt: string; cwd: string }[] = [];
-  const published: Experiment[] = [];
-  let head = "base000";
-  const deps: PipelineDeps = {
-    repositoryRoot: "/repo",
-    runAgent: async (role: RoleDefinition, prompt: string, context): Promise<AgentResult> => {
-      prompts.push({ role: role.id, prompt, cwd: context.cwd });
-      const answer = script[role.id]?.(prompt);
-      if (answer === undefined) return { ok: false, error: `no script for ${role.id}`, retryable: false, usage: {} };
-      if (answer instanceof Error) return { ok: false, error: answer.message, retryable: true, usage: { costUsd: 0.1 } };
-      if (role.id === "builder" && answer.committed === true) head = "head111";
-      return { ok: true, output: answer, usage: { costUsd: 0.25, tokensIn: 1_000, tokensOut: 200 } };
-    },
-    baselineRef: () => "base000",
-    createWorktree: (experimentId) => ({ worktree: `/worktrees/${experimentId}`, branch: `autolab/${experimentId}` }),
-    headRef: () => head,
-    isClean: () => options.clean ?? true,
-    changedFiles: () => (head === "base000" ? [] : options.changed ?? ["packages/sdk-js/src/reduce-request.ts"]),
-    diff: () => "diff --git a/packages/sdk-js/src/reduce-request.ts b/packages/sdk-js/src/reduce-request.ts\n+ changed",
-    runChecks: () => [{ name: "build", ok: true, detail: "" }, { name: "tests", ok: options.checksOk ?? true, detail: options.checksOk === false ? "1 failed" : "1300 passed" }],
-    runBenchmark: (root) => (root === "/baseline" ? options.baseline ?? bench({ "agent-loop": 1_000, rag: 500 }) : options.experiment ?? bench({ "agent-loop": 900, rag: 500 })),
-    baselineCheckout: () => "/baseline",
-    publish: (experiment) => {
-      published.push(experiment);
-      return options.prUrl ? { pushed: true, prUrl: options.prUrl, prNumber: 99, note: "pull request opened" } : { pushed: true, compareUrl: "https://example.invalid/compare", note: "pushed; pull request text stored" };
-    },
-  };
-  return { deps, prompts, published };
-}
+type RowOptions = { pass?: (round: number, phase: Phase) => boolean; at?: string; build?: string; claudeVersion?: string; only?: PathName };
 
-const SCOUT = (): Record<string, unknown> => ({
-  opportunities: [{
-    topic: "Rolling cache breakpoints for long tool loops", description: "Move the breakpoint forward as the loop grows.",
-    problem: "Long loops outrun the lookback.", technique: "Place breakpoints every N blocks.", relevance: "Agent loops are Mesh's main workload.",
-    expectedImpact: "high", evidence: [{ claim: "Providers document a lookback window.", basis: "reported", source: "provider docs" }],
-    sources: [{ title: "Prompt caching documentation", url: "https://example.invalid/docs", read: true }],
-  }],
-  areasExplored: ["prompt caching"], nextAreas: ["context editing interfaces offered by providers"],
-});
-const RESEARCH = (): Record<string, unknown> => ({
-  credible: true, summary: "Credible: the lookback is documented.", problem: "Long loops outrun the lookback.", technique: "Rolling breakpoints.",
-  evidence: [{ claim: "Documented lookback of 20 blocks.", basis: "established", source: "provider docs" }],
-  sources: [{ title: "Prompt caching documentation", read: true }], limitations: "At most four breakpoints.", recommendedExperiments: ["Replay long loops with rolling breakpoints."],
-});
-const DESIGN = (): Record<string, unknown> => ({
-  hypotheses: [
-    { statement: "billedCostPerTask on agent-loop falls by at least 5% with rolling breakpoints", proposedChange: "Add rolling breakpoints to the stamp.", metric: "billedCostPerTask", workload: "agent-loop", threshold: 5, guardrails: ["cache safety holds", "no test fails"], complexity: "small", priority: 70, needsQualityGate: false },
-    { statement: "make caching better", proposedChange: "x", metric: "billedCostPerTask", workload: "all", threshold: 1, guardrails: ["none"], complexity: "small", priority: 10, needsQualityGate: false },
-  ],
-});
-const BUILD = (): Record<string, unknown> => ({ summary: "Added rolling breakpoints.", filesChanged: ["packages/sdk-js/src/reduce-request.ts"], committed: true });
-const REDTEAM_PASS = (): Record<string, unknown> => ({ verdict: "pass", findings: [{ severity: "minor", title: "Naming", detail: "A helper could be clearer." }], attemptsMade: ["ran the cache check", "looked for extra calls"] });
-
-async function drain(db: Database, deps: PipelineDeps, maxSteps = 40): Promise<string[]> {
-  const ran: string[] = [];
-  let clock = 0;
-  for (let step = 0; step < maxSteps; step += 1) {
-    clock += 4_000; // far enough apart that every retry backoff has elapsed
-    // Follow-on tasks are queued at the real clock, so the loop's clock runs ahead of it.
-    const at = new Date(Date.now() + clock * 1000).toISOString();
-    generateWork(db, deps, { maintainerEveryMinutes: 1_000_000 }, at);
-    const task = claim(db, "test-worker", ROLE_IDS, at);
-    if (task === undefined) break;
-    const { runTask } = await import("./pipeline.js");
-    const outcome = await runTask(db, task, deps);
-    if (outcome.ok) complete(db, task.id, "test-worker", outcome.result, outcome.usage, at);
-    else fail(db, task.id, "test-worker", outcome.error, { retryable: outcome.retryable, usage: outcome.usage, at });
-    ran.push(`${task.kind}:${outcome.ok ? "ok" : "failed"}`);
-    if (task.kind === "pr.prepare" || task.kind === "maintain.monitor") continue;
-  }
-  return ran;
-}
-
-describe.skipIf(!sqliteAvailable())("the improvement loop, end to end with stand-in agents", () => {
-  it("discovers, researches, hypothesises, builds, evaluates, challenges and prepares a pull request, recording every step", async () => {
-    const db = memory();
-    let scouted = 0;
-    const { deps, prompts, published } = world({
-      scout: () => { scouted += 1; return scouted === 1 ? SCOUT() : { opportunities: SCOUT().opportunities, areasExplored: ["again"], nothingNew: "nothing new" }; },
-      researcher: RESEARCH, designer: DESIGN, builder: BUILD, "red-team": REDTEAM_PASS,
-    });
-    db.prepare("INSERT INTO settings (key, value) VALUES ('maintainer.lastQueued', ?)").run(later(1_000_000));
-    const ran = await drain(db, deps, 8);
-    expect(ran.slice(0, 7)).toEqual([
-      "scout.discover:ok", "research.investigate:ok", "design.hypothesise:ok", "build.implement:ok",
-      "evaluate.benchmark:ok", "redteam.review:ok", "pr.prepare:ok",
-    ]);
-
-    // Knowledge: one finding (credible), one measurable hypothesis (the vague one was refused), one experiment.
-    const finding = listFindings(db)[0]!;
-    expect(finding.status).toBe("credible");
-    expect(finding.limitations).toBe("At most four breakpoints.");
-    expect(listHypotheses(db)).toHaveLength(1);
-    expect(listHypotheses(db)[0]!.status).toBe("supported");
-    expect(db.prepare("SELECT COUNT(*) AS n FROM activity WHERE kind = 'hypothesis.rejected'").get()!.n).toBe(1);
-
-    const experiment = listExperiments(db)[0]!;
-    expect(experiment.status).toBe("pr_ready");
-    expect(experiment.baselineRef).toBe("base000");
-    expect(experiment.headRef).toBe("head111");
-    expect((experiment.evaluation as { verdict: string; measuredImprovement: number }).verdict).toBe("pass");
-    expect((experiment.evaluation as { measuredImprovement: number }).measuredImprovement).toBeCloseTo(10, 6);
-    expect(published).toHaveLength(1);
-
-    // The implementation row and the pull request text carry the evaluator's numbers.
-    const implementation = db.prepare("SELECT * FROM implementations").get()!;
-    expect(implementation.status).toBe("pr_ready");
-    expect(implementation.branch).toBe(experiment.branch);
-    const body = pullRequestBody(getExperiment(db, experiment.id)!, listHypotheses(db)[0]!);
-    expect(body).toContain("| agent-loop | 100.0 | 90.0 | +10.00% |");
-    expect(body).toContain("Merging is a human decision.");
-    expect(body).toContain("No model was run");
-
-    // Metrics for both arms are stored; the activity log tells the story.
-    expect(db.prepare("SELECT COUNT(*) AS n FROM metrics WHERE arm = 'baseline'").get()!.n).toBe(2);
-    expect(db.prepare("SELECT COUNT(*) AS n FROM metrics WHERE arm = 'experiment'").get()!.n).toBe(2);
-    const kinds = db.prepare("SELECT kind FROM activity ORDER BY id").all().map((row) => row.kind as string);
-    for (const kind of ["finding.recorded", "finding.credible", "hypothesis.recorded", "experiment.building", "experiment.built", "evaluation.pass", "experiment.approved", "implementation.pr_ready"]) {
-      expect(kinds, kind).toContain(kind);
+/** `rounds` rounds of one task on both paths in both phases. The MESH path costs `factor` times the plain one, give or take a little. */
+function roundsOf(task: { id: string; workload: string }, rounds: number, factor: number, options: RowOptions = {}): Row[] {
+  const rows: Row[] = [];
+  for (let index = 0; index < rounds; index += 1) {
+    serial += 1;
+    const round = `round-${serial}`;
+    const shared = { task: task.id, workload: task.workload, round, ...(options.at ? { at: options.at } : {}), ...(options.build ? { build: options.build } : {}), ...(options.claudeVersion ? { claudeVersion: options.claudeVersion } : {}) };
+    for (const phase of ["first", "repeat"] as const) {
+      rows.push(runRow({ ...shared, path: "passthrough", phase }));
+      if (options.only !== "passthrough") rows.push(runRow({ ...shared, path: "mesh", phase, factor: factor * (1 + 0.002 * (index % 3)), pass: options.pass?.(index, phase) ?? true }));
     }
+  }
+  return rows;
+}
 
-    // Each agent was told what the lab already knew; the Red Team saw the evaluator's numbers and the diff, not the Builder's summary.
-    expect(prompts.find((entry) => entry.role === "researcher")!.prompt).toContain("Rolling cache breakpoints for long tool loops");
-    expect(prompts.find((entry) => entry.role === "builder")!.cwd).toBe(experiment.worktree);
-    const redTeamPrompt = prompts.find((entry) => entry.role === "red-team")!.prompt;
-    expect(redTeamPrompt).toContain("THE EVALUATOR'S MEASUREMENTS");
-    expect(redTeamPrompt).toContain("diff --git");
-    expect(redTeamPrompt).not.toContain("Added rolling breakpoints.");
+const handRows = (): Row[] => REGISTRY.flatMap((task) => roundsOf(task, 4, 1, { build: "checkout@abc1234" }));
+const arm = (factors: Record<string, number>, rounds = 4, options: RowOptions = {}): Row[] =>
+  REGISTRY.flatMap((task) => roundsOf(task, rounds, factors[task.workload] ?? 1, options));
 
-    // With the queue empty the Scout went out again, to the NEXT area, and its rediscovery was recognised.
-    expect(ran[7]).toBe("scout.discover:ok");
-    expect(prompts.filter((entry) => entry.role === "scout")).toHaveLength(2);
-    expect(prompts.filter((entry) => entry.role === "scout")[1]!.prompt).toContain(FOCUS_AREAS[1]!);
-    expect(prompts.filter((entry) => entry.role === "scout")[1]!.prompt).toContain("Rolling cache breakpoints for long tool loops (credible)");
-    expect(listFindings(db)).toHaveLength(1);
-    expect(db.prepare("SELECT COUNT(*) AS n FROM activity WHERE kind = 'finding.duplicate'").get()!.n).toBeGreaterThanOrEqual(1);
-    expect(db.prepare("SELECT value FROM settings WHERE key = 'scout.extraAreas'").get()!.value).toContain("context editing");
+describe("reading the sandbox's rows: where the cost sits", () => {
+  it("splits a run's cost by token class, and the parts add up to the bill", () => {
+    const row = runRow({ task: "coding-fix", workload: "coding agent", round: "x", path: "passthrough", phase: "repeat" });
+    const parts = costByClass(row)!;
+    expect(parts.input + parts.cacheWrite + parts.cacheRead + parts.output).toBeCloseTo(row.costUsd!, 10);
+    expect(parts.cacheRead).toBeGreaterThan(parts.input);
+    expect(parts.cacheWrite).toBe(0);
   });
 
-  it("opens a pull request when it can, and records where it is", async () => {
-    const db = memory();
-    const { deps } = world({ scout: SCOUT, researcher: RESEARCH, designer: DESIGN, builder: BUILD, "red-team": REDTEAM_PASS }, { prUrl: "https://example.invalid/pull/99" });
-    await drain(db, deps, 7);
-    expect(listExperiments(db)[0]!.status).toBe("pr_open");
-    expect(db.prepare("SELECT pr_url, pr_number, status FROM implementations").get()).toMatchObject({ pr_url: "https://example.invalid/pull/99", pr_number: 99, status: "pr_open" });
+  it("ranks the heaviest bucket of the heaviest-weighted workload first, never targets the control, and says what it cannot measure", () => {
+    const diagnosis = diagnose({ rows: handRows(), weights: WEIGHTS, at: T0 });
+    expect(diagnosis.runs).toBe(48);
+    expect(diagnosis.workloads[0]!.workload).toBe("coding agent");
+    expect(diagnosis.workloads[0]!.phases.repeat!.path).toBe("passthrough");
+    expect(diagnosis.targets[0]).toMatchObject({ workload: "coding agent", costClass: "cacheRead", phase: "repeat" });
+    expect(diagnosis.targets[0]!.classShare).toBeCloseTo(0.8, 2);
+    expect(diagnosis.targets[0]!.score).toBeCloseTo((25 / 43) * 0.8, 2);
+    expect(diagnosis.targets[1]).toMatchObject({ workload: "document Q&A", costClass: "input" });
+    expect(diagnosis.targets.some((target) => target.workload === CONTROL_WORKLOAD)).toBe(false);
+    const unmeasured = diagnosis.unmeasured.map((entry) => entry.workload);
+    expect(unmeasured).toEqual(expect.arrayContaining(["multi-agent", "codebase question", "browsing agent", "structured extraction"]));
+    expect(unmeasured).not.toContain("coding agent");
+    expect(diagnosis.meshBuilds).toEqual(["0.0.0 checkout@abc1234"]);
+
+    const text = renderDiagnosis(diagnosis);
+    expect(text).toMatch(/coding agent {3}weight 25/);
+    expect(text).toMatch(/cache reads 80%/);
+    expect(text).toMatch(/levers that acted: none of 12 requests/);
+    expect(text).toMatch(/Not measured, because the sandbox has no rows for them/);
   });
 
-  it("the Evaluator fails an experiment that does not reach its own threshold, and the lesson is kept", async () => {
-    const db = memory();
-    const { deps, published } = world({ scout: SCOUT, researcher: RESEARCH, designer: DESIGN, builder: BUILD, "red-team": REDTEAM_PASS },
-      { experiment: bench({ "agent-loop": 980, rag: 500 }) });
-    const ran = await drain(db, deps, 6);
-    expect(ran).toContain("evaluate.benchmark:ok");
-    expect(ran).not.toContain("redteam.review:ok");
-    const experiment = listExperiments(db)[0]!;
-    expect(experiment.status).toBe("failed");
-    expect(experiment.failureReason).toMatch(/improved by 2\.00, below the 5/);
-    expect(experiment.lessons).toMatch(/narrower variant/);
-    expect(listHypotheses(db)[0]!.status).toBe("refuted");
-    expect(published).toHaveLength(0);
-    // The failure is what the next agent on this subject is told.
-    expect(recallText(db, "rolling breakpoints billedCostPerTask agent-loop")).toMatch(/FAILED/);
+  it("with no rows it names no target and says how to get some", () => {
+    const diagnosis = diagnose({ rows: [], weights: WEIGHTS, at: T0 });
+    expect(diagnosis.targets).toEqual([]);
+    expect(diagnosis.notes.join(" ")).toMatch(/pnpm sandbox/);
   });
 
-  it("the Red Team can stop an experiment the Evaluator passed", async () => {
-    const db = memory();
-    const { deps, published } = world({
-      scout: SCOUT, researcher: RESEARCH, designer: DESIGN, builder: BUILD,
-      "red-team": () => ({ verdict: "block", findings: [{ severity: "blocking", title: "Breaks the cache for callers with their own breakpoints", detail: "The new breakpoint is placed even when the caller marked the request." }], attemptsMade: ["read the diff"] }),
-    });
-    await drain(db, deps, 7);
-    const experiment = listExperiments(db)[0]!;
-    expect(experiment.status).toBe("rejected");
-    expect(experiment.failureReason).toMatch(/Red Team: Breaks the cache/);
-    expect(published).toHaveLength(0);
-    expect(db.prepare("SELECT COUNT(*) AS n FROM implementations").get()!.n).toBe(0);
-  });
-
-  it("a bare 'block' with nothing to point at does not block", async () => {
-    const db = memory();
-    const { deps } = world({ scout: SCOUT, researcher: RESEARCH, designer: DESIGN, builder: BUILD, "red-team": () => ({ verdict: "block", findings: [], attemptsMade: [] }) });
-    await drain(db, deps, 7);
-    expect(listExperiments(db)[0]!.status).toBe("pr_ready");
-  });
-
-  it("an experiment that edits the benchmark, CI or a version is rejected before it is measured", async () => {
-    const db = memory();
-    const { deps } = world({ scout: SCOUT, researcher: RESEARCH, designer: DESIGN, builder: BUILD }, { changed: ["packages/sdk-js/src/reduce-request.ts", "lab/autolab/bench-workloads.ts"] });
-    const ran = await drain(db, deps, 5);
-    expect(ran).not.toContain("evaluate.benchmark:ok");
-    expect(listExperiments(db)[0]!.status).toBe("rejected");
-    expect(listExperiments(db)[0]!.failureReason).toMatch(/protected paths: lab\/autolab\/bench-workloads\.ts/);
-  });
-
-  it("a Builder that reports success without a commit, or leaves work uncommitted, has built nothing", async () => {
-    const dbA = memory();
-    const a = world({ scout: SCOUT, researcher: RESEARCH, designer: DESIGN, builder: () => ({ summary: "done", filesChanged: [], committed: false }) });
-    await drain(dbA, a.deps, 4);
-    expect(listExperiments(dbA)[0]!.failureReason).toMatch(/no new commit/);
-    const dbB = memory();
-    const b = world({ scout: SCOUT, researcher: RESEARCH, designer: DESIGN, builder: BUILD }, { clean: false });
-    await drain(dbB, b.deps, 4);
-    expect(listExperiments(dbB)[0]!.failureReason).toMatch(/uncommitted/);
-  });
-
-  it("research resting only on speculation is not credible, whatever the Researcher says", async () => {
-    const db = memory();
-    const { deps } = world({
-      scout: SCOUT,
-      researcher: () => ({ ...RESEARCH(), evidence: [{ claim: "It should work.", basis: "speculative" }] }),
-    });
-    const ran = await drain(db, deps, 3);
-    expect(listFindings(db)[0]!.status).toBe("not_credible");
-    expect(ran).not.toContain("design.hypothesise:ok");
-  });
-
-  it("an agent failure is retried, and a task that keeps failing ends dead without stopping the lab", async () => {
-    const db = memory();
-    let attempts = 0;
-    const { deps } = world({ scout: () => { attempts += 1; return new Error("provider overloaded"); } });
-    const ran = await drain(db, deps, 6);
-    expect(attempts).toBeGreaterThanOrEqual(2);
-    expect(ran.filter((entry) => entry === "scout.discover:failed").length).toBeGreaterThanOrEqual(2);
-    expect(listTasks(db, { status: "dead" }).length).toBeGreaterThanOrEqual(1);
-    // The lab carries on: the next scouting task was generated.
-    expect(db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE kind = 'scout.discover'").get()!.n).toBeGreaterThanOrEqual(2);
+  it("leaves out rows taken under other conditions than the newest row's", () => {
+    const old = runRow({ task: "coding-fix", workload: "coding agent", round: "old", path: "passthrough", phase: "repeat", tokenReminder: "off", at: "2026-11-01T00:00:00.000Z" });
+    const diagnosis = diagnose({ rows: [old, ...handRows()], weights: WEIGHTS, at: T0 });
+    expect(diagnosis.runs).toBe(48);
+    expect(diagnosis.notes.join(" ")).toMatch(/1 rows taken under other conditions/);
   });
 });
 
-describe("the Evaluator's rule", () => {
-  const hypothesis = {
-    id: "h", statement: "billedCostPerTask on agent-loop falls by at least 5%", proposedChange: "x", metric: "billedCostPerTask", threshold: 5,
-    guardrails: ["g"], benchmarkRequirements: ["workload:agent-loop"], priority: 50, status: "testing" as const, createdBy: "designer", createdAt: T0,
+describe("the judgement: a candidate against main, from sandbox rows only", () => {
+  const stat = (medianPercent: number, q1: number, q3: number, pairs = 4) => ({ pairs, medianPercent, q1, q3, noise: false, fewPairs: pairs < 4, setAside: 0, meshWarm: 0, meshCold: 0 });
+
+  it("calls a difference only when the interquartile ranges are apart and the saving is at least a point", () => {
+    expect(effectOf(stat(-8, -8.5, -7.5), stat(0, -0.2, 0.2))).toMatchObject({ effect: "cheaper", differencePoints: -8 });
+    expect(effectOf(stat(-0.6, -0.7, -0.5), stat(0, -0.1, 0.1)).effect).toBe("noise"); // apart, but under a point
+    expect(effectOf(stat(-3, -6, 0.1), stat(0, -0.2, 0.2)).effect).toBe("noise"); // the ranges overlap
+    expect(effectOf(stat(2, 1.5, 2.5), stat(0, -0.2, 0.2)).effect).toBe("dearer");
+    expect(effectOf(stat(-8, -8.5, -7.5, MIN_PAIRS - 1), stat(0, -0.2, 0.2)).effect).toBe("too-few");
+  });
+
+  it("passes the cheap first look only when the targeted workload is cheaper beyond the noise", () => {
+    const main = arm({});
+    const good = judge({ candidateRows: arm({ "coding agent": 0.9 }), mainRows: main, target: "coding agent", scope: "target", weights: WEIGHTS });
+    expect(good).toMatchObject({ verdict: "pass", scope: "target", basis: "SANDBOX" });
+    expect(good.lines).toHaveLength(2);
+    expect(good.lines.every((line) => line.effect === "cheaper" && line.differencePoints! < -5)).toBe(true);
+
+    const nothing = judge({ candidateRows: arm({}), mainRows: main, target: "coding agent", scope: "target", weights: WEIGHTS });
+    expect(nothing.verdict).toBe("fail");
+    expect(nothing.reasons.join(" ")).toMatch(/no saving beyond the noise on "coding agent"/);
+
+    const few = judge({ candidateRows: arm({ "coding agent": 0.9 }, 3), mainRows: main, target: "coding agent", scope: "target", weights: WEIGHTS });
+    expect(few.verdict).toBe("inconclusive");
+    expect(few.reasons.join(" ")).toMatch(/too few like-for-like pairs/);
+  });
+
+  it("fails a saving that breaks the answer", () => {
+    const broken = arm({ "coding agent": 0.9 }, 4, { pass: (round, phase) => !(round === 1 && phase === "repeat") });
+    const verdict = judge({ candidateRows: broken, mainRows: arm({}), target: "coding agent", scope: "target", weights: WEIGHTS });
+    expect(verdict.verdict).toBe("fail");
+    expect(verdict.reasons.join(" ")).toMatch(/pass rate fell on "coding agent" \(repeat\): the candidate passed 3 of 4 through MESH, main 4 of 4/);
+  });
+
+  it("the full round passes a lever that is cheaper on its workload and harms nothing, and puts a weighted figure on it", () => {
+    const verdict = judge({ candidateRows: arm({ "coding agent": 0.9 }), mainRows: arm({}), target: "coding agent", scope: "full", weights: WEIGHTS });
+    expect(verdict.verdict).toBe("pass");
+    expect(verdict.lines).toHaveLength(6);
+    expect(verdict.weightedDifferencePoints!).toBeLessThan(-3);
+  });
+
+  it("the full round fails a lever that costs more anywhere, the already-lean control included", () => {
+    const verdict = judge({ candidateRows: arm({ "coding agent": 0.9, "already lean": 1.05 }), mainRows: arm({}), target: "coding agent", scope: "full", weights: WEIGHTS });
+    expect(verdict.verdict).toBe("fail");
+    expect(verdict.reasons.join(" ")).toMatch(/"already lean" \((first|repeat)\) costs more/);
+  });
+
+  it("the full round makes no call while a weighted workload is unmeasured", () => {
+    const candidate = arm({ "coding agent": 0.9 }).filter((row) => row.workload !== "document Q&A");
+    const verdict = judge({ candidateRows: candidate, mainRows: arm({}), target: "coding agent", scope: "full", weights: WEIGHTS });
+    expect(verdict.verdict).toBe("inconclusive");
+    expect(verdict.weightedDifferencePoints).toBeNull();
+  });
+
+  it("reuses main's rows only when they were taken the same way and recently", () => {
+    const task = REGISTRY[0]!;
+    const now = new Date("2026-11-29T12:00:00.000Z");
+    const candidate = roundsOf(task, 2, 0.9, { at: "2026-11-29T11:00:00.000Z" });
+    const fresh = roundsOf(task, 2, 1, { at: "2026-11-28T11:00:00.000Z" });
+    const old = roundsOf(task, 2, 1, { at: "2026-11-10T11:00:00.000Z" });
+    const otherVersion = roundsOf(task, 2, 1, { at: "2026-11-28T11:00:00.000Z", claudeVersion: "1.9.0" });
+    expect(comparableRows([...fresh, ...old, ...otherVersion], candidate, now, 7)).toEqual(fresh);
+    expect(comparableRows([...fresh, ...old, ...otherVersion], [], now, 7)).toHaveLength(16);
+    expect(roundsAttempted(fresh, "coding-fix")).toBe(2);
+    expect(roundsAttempted(fresh, "doc-qa")).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The whole loop, with stand-ins for the build agent, git and the sandbox
+// ---------------------------------------------------------------------------
+
+type World = {
+  db: Database; deps: PipelineDeps; arms: Map<string, Row[]>; calls: SandboxRequest[]; prompts: string[];
+  published: string[]; deadEnds: { entry: DeadEnd; markdown: string }[]; merged: Set<string>; checksRun: () => number;
+};
+
+const BUILT = {
+  lever: "rolling cache breakpoint", hypothesis: "A breakpoint that follows the tool loop makes the coding agent 8% cheaper than main",
+  expectedSavingPercent: 8, summary: "Moves the cache breakpoint forward each turn.", filesChanged: ["packages/sdk-js/src/lever.ts"], committed: true,
+};
+
+function world(options: {
+  hand?: Row[];
+  /** What the candidate's MESH path costs against the plain path, by workload. Main is always 1. */
+  factor?: Record<string, number>;
+  candidatePass?: (workload: string, round: number, phase: Phase) => boolean;
+  build?: (prompt: string) => Record<string, unknown> | AgentResult | undefined;
+  changed?: string[];
+  checks?: CheckResult[];
+  /** Return a result to stand in for the stand-in sandbox on this call. */
+  sandbox?: (request: SandboxRequest, w: World) => SandboxResult | undefined;
+  config?: Partial<typeof DEFAULT_CONFIG>;
+} = {}): World {
+  const db = memory();
+  const hand = options.hand ?? handRows();
+  const arms = new Map<string, Row[]>();
+  const calls: SandboxRequest[] = [];
+  const prompts: string[] = [];
+  const published: string[] = [];
+  const deadEnds: { entry: DeadEnd; markdown: string }[] = [];
+  const merged = new Set<string>();
+  let checksRun = 0;
+  const w = { db, arms, calls, prompts, published, deadEnds, merged, checksRun: () => checksRun } as World;
+  w.deps = {
+    repositoryRoot: "/repo",
+    runAgent: async (_role, prompt) => {
+      prompts.push(prompt);
+      const answer = options.build?.(prompt) ?? BUILT;
+      if (typeof (answer as { ok?: unknown }).ok === "boolean") return answer as AgentResult;
+      return { ok: true, output: answer as Record<string, unknown>, usage: { costUsd: 1.2 } };
+    },
+    baselineRef: () => BASE,
+    createWorktree: (id) => ({ worktree: `/wt/${id}`, branch: `autolab/${id}` }),
+    headRef: (worktree) => `head-${worktree.split("/").pop()}`,
+    isClean: () => true,
+    changedFiles: () => options.changed ?? ["packages/sdk-js/src/lever.ts"],
+    runChecks: () => { checksRun += 1; return options.checks ?? [{ name: "install and build", ok: true, detail: "" }, { name: "tests", ok: true, detail: "" }]; },
+    baselineCheckout: (ref) => `/baselines/${ref.slice(0, 12)}`,
+    meshEntry: (root) => `${root}/packages/cli/src/main.ts`,
+    sandboxRows: () => ({ rows: [...hand, ...[...arms.values()].flat()], meshRows: hand, sources: ["/hand/runs.jsonl"] }),
+    sandboxStamp: () => `${hand.length}:${[...arms.values()].reduce((sum, rows) => sum + rows.length, 0)}`,
+    sandboxTasks: () => REGISTRY,
+    armDirectory: (name) => `/arms/${name}`,
+    armRows: (directory) => [...(arms.get(directory) ?? [])],
+    runSandbox: async (request) => {
+      calls.push(request);
+      const replaced = options.sandbox?.(request, w);
+      if (replaced !== undefined) return replaced;
+      const rows = arms.get(request.out) ?? [];
+      for (const id of request.tasks) {
+        const task = REGISTRY.find((entry) => entry.id === id)!;
+        const candidate = request.arm === "candidate";
+        rows.push(...roundsOf(task, request.rounds, candidate ? options.factor?.[task.workload] ?? 1 : 1, {
+          at: new Date().toISOString(),
+          ...(candidate && options.candidatePass ? { pass: (round: number, phase: Phase) => options.candidatePass!(task.workload, round, phase) } : {}),
+        }));
+      }
+      arms.set(request.out, rows);
+      return { stopped: "finished", message: "" };
+    },
+    publish: (experiment, body) => {
+      published.push(body);
+      return { pushed: true, compareUrl: `https://example.test/compare/main...${experiment.branch}`, bodyPath: `/pr/${experiment.id}.md`, note: "branch pushed for the Command Center" };
+    },
+    recordDeadEnd: (entry, markdown) => { deadEnds.push({ entry, markdown }); return { path: "/brain/product/lab-dead-ends.md", note: "appended" }; },
+    leverRanking: () => "RANKING: 1. Getting the prompt cache to hit",
+    isMerged: (ref) => merged.has(ref),
   };
-  const ok = [{ name: "tests", ok: true, detail: "" }];
+  saveConfig(db, { sandboxFromHour: 0, sandboxToHour: 0, sandboxRunsPerHour: 10_000, dailySandboxRuns: 10_000, dailyAgentRuns: 100, dailyBudgetUsd: 1_000, ...options.config });
+  return w;
+}
 
-  it("passes only when the claimed metric clears its threshold and nothing else got worse", () => {
-    expect(evaluate(hypothesis, bench({ "agent-loop": 1_000, rag: 500 }), bench({ "agent-loop": 900, rag: 500 }), ok).verdict).toBe("pass");
-    expect(evaluate(hypothesis, bench({ "agent-loop": 1_000, rag: 500 }), bench({ "agent-loop": 960, rag: 500 }), ok).verdict).toBe("fail");
+const OPEN = ["planned", "building", "built", "evaluating", "approved"];
+const settled = (w: World, count = 1): boolean => listExperiments(w.db).filter((entry) => !OPEN.includes(entry.status)).length >= count;
+
+/** Run the loop as the daemon and its workers would, one task at a time, until nothing can start or `until` holds. */
+async function drive(w: World, options: { until?: () => boolean; at?: string; limit?: number } = {}): Promise<void> {
+  for (let step = 0; step < (options.limit ?? 200); step += 1) {
+    if (options.until?.()) return;
+    const config = loadConfig(w.db);
+    generateWork(w.db, w.deps, config, options.at);
+    const { roles } = startableRoles(w.db, config, options.at);
+    if ((await workOnce(w.db, "w1", roles, w.deps, options.at)) === undefined) return;
+  }
+  throw new Error("the loop did not settle");
+}
+
+describe.skipIf(!sqliteAvailable())("the loop, end to end with a stand-in builder and a stand-in sandbox", () => {
+  it("diagnoses, builds one lever, judges it on its own workload first and then on every workload, and hands a pass to the Command Center", async () => {
+    const w = world({ factor: { "coding agent": 0.9 } });
+    await drive(w, { until: () => settled(w) });
+    const [experiment] = listExperiments(w.db);
+
+    expect(latestDiagnosis(w.db)!.targets[0]).toMatchObject({ workload: "coding agent", costClass: "cacheRead" });
+    expect(w.prompts).toHaveLength(1);
+    expect(w.prompts[0]).toMatch(/THE BUCKET TO SHRINK: cache reads on the "coding agent" workload/);
+    expect(w.prompts[0]).toMatch(/Where the cost sits, from 48 sandbox runs/);
+    expect(w.prompts[0]).toContain("RANKING: 1. Getting the prompt cache to hit");
+    expect(w.prompts[0]).toMatch(/You may not edit: scripts\/sandbox\//);
+
+    // Cheap first: only the targeted task, the two arms in turn; then the rest.
+    expect(w.calls.slice(0, 4).map((call) => `${call.arm}:${call.tasks.join(",")}`)).toEqual(["candidate:coding-fix", "main:coding-fix", "candidate:coding-fix", "main:coding-fix"]);
+    expect(w.calls.slice(4).map((call) => `${call.arm}:${call.tasks.join(",")}`)).toEqual(["candidate:doc-qa,lean-control", "main:doc-qa,lean-control", "candidate:doc-qa,lean-control", "main:doc-qa,lean-control"]);
+    expect(w.calls.every((call) => call.rounds === 2 && call.model === MODEL)).toBe(true);
+    const candidateCall = w.calls.find((call) => call.arm === "candidate")!;
+    const mainCall = w.calls.find((call) => call.arm === "main")!;
+    expect(candidateCall.meshBin).toBe(`/wt/${experiment!.id}/packages/cli/src/main.ts`);
+    expect(candidateCall.out).toBe(`/arms/${experiment!.id}`);
+    expect(mainCall.meshBin).toBe("/baselines/base00000000/packages/cli/src/main.ts");
+    expect(mainCall.out).toBe("/arms/main-base00000000");
+
+    expect(experiment!.status).toBe("pr_ready");
+    expect(experiment!.title).toBe("rolling cache breakpoint on coding agent");
+    expect(experiment!.evaluation).toMatchObject({ verdict: "pass", scope: "full", basis: "SANDBOX", workload: "coding agent", candidateRuns: 48, mainRuns: 48 });
+    expect((experiment!.evaluation as { measuredImprovement: number }).measuredImprovement).toBeGreaterThan(5);
+    expect(getHypothesis(w.db, experiment!.hypothesisId)).toMatchObject({ status: "supported", proposedChange: "rolling cache breakpoint", threshold: 8 });
+    expect(w.checksRun()).toBe(1);
+    expect(w.deadEnds).toHaveLength(0);
+    expect(w.published).toHaveLength(1);
+    expect(w.published[0]).toMatch(/## Judged by the sandbox/);
+    expect(w.published[0]).toMatch(/\| coding agent \| repeat \| -\d+\.\d% .* \| cheaper \| 4\/4 \/ 4\/4 \|/);
+    expect(w.published[0]).toMatch(/Nothing was promoted on a simulated or replayed number/);
+    expect(db_count(w.db, "implementations")).toBe(1);
   });
 
-  it("fails a change that helps its own workload and raises the bill on another", () => {
-    const result = evaluate(hypothesis, bench({ "agent-loop": 1_000, rag: 500 }), bench({ "agent-loop": 800, rag: 520 }), ok);
-    expect(result.verdict).toBe("fail");
-    expect(result.reasons.join(" ")).toMatch(/billed cost per task on rag is 4\.00% HIGHER/);
+  it("starts one experiment at a time, and leaves a workload alone while its lever waits for review", async () => {
+    const w = world({ factor: { "coding agent": 0.9 } });
+    await drive(w, { until: () => listExperiments(w.db).length === 1 && w.calls.length >= 1 });
+    expect(listExperiments(w.db)).toHaveLength(1);
+    const during = generateWork(w.db, w.deps, loadConfig(w.db));
+    expect(during.started).toBeUndefined();
+    expect(during.idle).toMatch(/is (building|built|evaluating)/);
+
+    await drive(w, { until: () => settled(w) });
+    const next = generateWork(w.db, w.deps, loadConfig(w.db));
+    expect(next.started).toBeDefined();
+    const second = listExperiments(w.db).find((entry) => entry.id === next.started)!;
+    expect(getHypothesis(w.db, second.hypothesisId)!.benchmarkRequirements).toContain("workload:document Q&A");
   });
 
-  it("fails on a red check, a broken prompt cache, more calls, more errors, or a different benchmark version", () => {
-    const base = bench({ "agent-loop": 1_000 });
-    const better = { "agent-loop": 800 };
-    expect(evaluate(hypothesis, base, bench(better), [{ name: "tests", ok: false, detail: "2 failed" }]).reasons.join(" ")).toMatch(/checks failed: tests/);
-    expect(evaluate(hypothesis, base, bench(better, { cacheSafe: false }), ok).reasons.join(" ")).toMatch(/prompt cache is no longer safe/);
-    expect(evaluate(hypothesis, base, bench(better, { apiCalls: 60 }), ok).reasons.join(" ")).toMatch(/more API calls/);
-    expect(evaluate(hypothesis, base, bench(better, { errorRate: 0.1 }), ok).reasons.join(" ")).toMatch(/error rate rose/);
-    expect(evaluate(hypothesis, base, bench(better, {}, "v2"), ok).reasons.join(" ")).toMatch(/benchmark versions differ/);
-    expect(evaluate({ ...hypothesis, benchmarkRequirements: ["workload:nope"] }, base, bench(better), ok).reasons.join(" ")).toMatch(/no workload "nope"/);
+  it("a lever the sandbox cannot tell from main fails on the cheap first look and goes on the dead-ends page with its numbers", async () => {
+    const w = world();
+    await drive(w, { until: () => settled(w) });
+    const [experiment] = listExperiments(w.db);
+    expect(experiment!.status).toBe("failed");
+    expect(experiment!.failureReason).toMatch(/no saving beyond the noise/);
+    expect(w.calls).toHaveLength(4); // the full round was never paid for
+    expect(w.calls.every((call) => call.tasks.join(",") === "coding-fix")).toBe(true);
+    expect(w.published).toHaveLength(0);
+    expect(w.deadEnds).toHaveLength(1);
+    expect(w.deadEnds[0]!.entry).toMatchObject({ verdict: "fail", workload: "coding agent", lever: "rolling cache breakpoint", candidateRuns: 16, mainRuns: 16, baselineRef: BASE });
+    expect(w.deadEnds[0]!.markdown).toMatch(/· rolling cache breakpoint · "coding agent" · failed/);
+    expect(w.deadEnds[0]!.markdown).toMatch(/no saving beyond the noise/);
+    expect(w.deadEnds[0]!.markdown).toMatch(/\| coding agent \| repeat \| .*n=4\) \| .*n=4\) \| [+-]0\.0 pts \| noise \|/);
+
+    // The bucket gets a second attempt, told what failed, and main is not measured again.
+    await drive(w, { until: () => settled(w, 2) });
+    expect(w.prompts[1]).toMatch(/ALREADY TRIED ON THIS WORKLOAD AND FAILED/);
+    expect(w.prompts[1]).toContain("rolling cache breakpoint on coding agent");
+    expect(w.calls.slice(4).map((call) => call.arm)).toEqual(["candidate", "candidate"]);
+    // After its attempts the loop moves to the next bucket, not round the same one for ever.
+    const third = generateWork(w.db, w.deps, loadConfig(w.db));
+    const hypothesis = getHypothesis(w.db, listExperiments(w.db).find((entry) => entry.id === third.started)!.hypothesisId)!;
+    expect(hypothesis.benchmarkRequirements).toEqual(expect.arrayContaining(["workload:document Q&A", "class:input"]));
   });
 
-  it("holds a change to what the model reads until quality has been measured", () => {
-    const result = evaluate({ ...hypothesis, benchmarkRequirements: ["workload:agent-loop", "needs-quality-gate"] }, bench({ "agent-loop": 1_000 }), bench({ "agent-loop": 800 }), ok);
-    expect(result.verdict).toBe("held");
-    expect(result.reasons.join(" ")).toMatch(/quality gate/);
+  it("when the sandbox cannot make a call it adds rounds up to its limit, then records the lever as not shown", async () => {
+    const w = world({
+      config: { judgeMaxRounds: 6 },
+      sandbox: (request, self) => {
+        if (request.arm !== "candidate") return undefined;
+        // The candidate's MESH path never completes: no like-for-like pairs.
+        const rows = self.arms.get(request.out) ?? [];
+        for (const id of request.tasks) rows.push(...roundsOf(REGISTRY.find((entry) => entry.id === id)!, request.rounds, 1, { only: "passthrough", at: new Date().toISOString() }));
+        self.arms.set(request.out, rows);
+        return { stopped: "finished", message: "" };
+      },
+    });
+    await drive(w, { until: () => settled(w) });
+    const [experiment] = listExperiments(w.db);
+    expect(w.calls).toHaveLength(6);
+    expect(experiment).toMatchObject({ status: "failed", retryJustified: true });
+    expect(w.deadEnds[0]!.entry.verdict).toBe("inconclusive");
+    expect(w.deadEnds[0]!.markdown).toMatch(/not shown/);
+    expect(w.deadEnds[0]!.markdown).toMatch(/could not tell it from main in the rounds allowed/);
   });
 
-  it("reads cacheReadShare in percentage points, higher is better", () => {
-    const share = { ...hypothesis, metric: "cacheReadShare", threshold: 10 };
-    expect(evaluate(share, bench({ "agent-loop": 1_000 }, { cacheReadShare: 0.5 }), bench({ "agent-loop": 1_000 }, { cacheReadShare: 0.65 }), ok).verdict).toBe("pass");
-    expect(evaluate(share, bench({ "agent-loop": 1_000 }, { cacheReadShare: 0.5 }), bench({ "agent-loop": 1_000 }, { cacheReadShare: 0.55 }), ok).verdict).toBe("fail");
+  it("the full round stops a lever that is cheaper on its own workload but costs more on the already-lean control", async () => {
+    const w = world({ factor: { "coding agent": 0.9, "already lean": 1.05 } });
+    await drive(w, { until: () => settled(w) });
+    const [experiment] = listExperiments(w.db);
+    expect(w.calls).toHaveLength(8);
+    expect(experiment!.status).toBe("failed");
+    expect(experiment!.evaluation).toMatchObject({ verdict: "fail", scope: "full" });
+    expect(experiment!.failureReason).toMatch(/"already lean" \((first|repeat)\) costs more/);
+    expect(w.deadEnds).toHaveLength(1);
+    expect(w.published).toHaveLength(0);
+  });
+
+  it("the full round stops a lever that lowers any workload's pass rate", async () => {
+    const w = world({ factor: { "coding agent": 0.9 }, candidatePass: (workload, round, phase) => !(workload === "document Q&A" && round === 0 && phase === "repeat") });
+    await drive(w, { until: () => settled(w) });
+    expect(listExperiments(w.db)[0]!.failureReason).toMatch(/pass rate fell on "document Q&A" \(repeat\)/);
+    expect(w.published).toHaveLength(0);
+  });
+
+  it("a usage limit in the build stops everything that uses the login until it lifts, and is never retried into", async () => {
+    let limited = true;
+    const w = world({
+      factor: { "coding agent": 0.9 },
+      build: () => (limited ? { ok: false, error: "the login is at its usage limit", retryable: true, usage: {}, limit: "You've hit your session limit · resets 1am (Europe/London)" } : undefined),
+    });
+    await drive(w);
+    expect(w.prompts).toHaveLength(1); // one start, not forty-nine
+    const hold = activeHold(w.db)!;
+    expect(Date.parse(hold.until)).toBeGreaterThan(Date.now());
+    expect(hold.reason).toMatch(/session limit/);
+    const task = listTasks(w.db, { role: "build" })[0]!;
+    expect(task).toMatchObject({ status: "queued", attempts: 0, runAfter: hold.until });
+    expect(listExperiments(w.db)[0]!.status).toBe("building");
+    const now = startableRoles(w.db, loadConfig(w.db));
+    expect(now.roles).toEqual(["diagnose"]);
+    expect(now.reason).toMatch(/holding until/);
+    expect(orchestratorState(w.db).hold).toEqual(hold);
+
+    limited = false;
+    const after = new Date(Date.parse(hold.until) + 1_000).toISOString();
+    expect(startableRoles(w.db, loadConfig(w.db), after).roles).toEqual(ROLE_IDS);
+    await drive(w, { at: after, until: () => w.prompts.length === 2 });
+    expect(w.prompts).toHaveLength(2);
+    expect(listExperiments(w.db)[0]!.status).not.toBe("building");
+  });
+
+  it("a usage limit during a sandbox round holds the lab until the reset, then carries on from the rows already recorded", async () => {
+    const reset = new Date(Date.now() + 3 * 3_600_000).toISOString();
+    let hit = false;
+    const w = world({
+      factor: { "coding agent": 0.9 },
+      sandbox: (request, self) => {
+        if (hit || self.calls.length !== 2) return undefined;
+        hit = true; // the second call (main) gets one round in before the login runs out
+        self.arms.set(request.out, roundsOf(REGISTRY[0]!, 1, 1, { at: new Date().toISOString() }));
+        return { stopped: "limit", message: "You've hit your session limit · resets 1am (Europe/London)", resetsAt: reset };
+      },
+    });
+    await drive(w);
+    expect(w.calls).toHaveLength(2);
+    expect(activeHold(w.db)!.until).toBe(reset);
+    expect(listTasks(w.db, { role: "judge" })[0]).toMatchObject({ status: "queued", attempts: 0, runAfter: reset });
+    expect(startableRoles(w.db, loadConfig(w.db)).roles).toEqual(["diagnose"]);
+
+    await drive(w, { at: new Date(Date.parse(reset) + 1_000).toISOString(), until: () => settled(w) });
+    expect(roundsAttempted(w.arms.get("/arms/main-base00000000")!, "coding-fix")).toBe(4); // three more, not four
+    expect(listExperiments(w.db)[0]!.status).toBe("pr_ready");
+  });
+
+  it("keeps to its own hourly sandbox limit", async () => {
+    const w = world({ factor: { "coding agent": 0.9 }, config: { sandboxRunsPerHour: 8 } });
+    await drive(w);
+    expect(w.calls).toHaveLength(1); // two rounds of one task on two paths in two phases: the hour's eight runs
+    expect(sandboxAllowance(w.db, loadConfig(w.db)).hour).toBe(0);
+    expect(orchestratorState(w.db).sandbox.usedHour).toBe(8);
+    const task = listTasks(w.db, { role: "judge" })[0]!;
+    expect(task).toMatchObject({ status: "queued", attempts: 0 });
+    expect(task.error).toMatch(/sandbox limit is used up \(8 runs in the last hour of 8/);
+    expect(Date.parse(task.runAfter)).toBeGreaterThan(Date.now());
+  });
+
+  it("starts sandbox rounds only inside its hours", async () => {
+    expect(nextSandboxStart({ sandboxFromHour: 23, sandboxToHour: 7 }, new Date(2026, 10, 29, 12, 0))).toEqual(new Date(2026, 10, 29, 23, 0));
+    expect(nextSandboxStart({ sandboxFromHour: 23, sandboxToHour: 7 }, new Date(2026, 10, 29, 23, 30))).toBeNull();
+    expect(nextSandboxStart({ sandboxFromHour: 23, sandboxToHour: 7 }, new Date(2026, 10, 30, 3, 0))).toBeNull();
+    expect(nextSandboxStart({ sandboxFromHour: 23, sandboxToHour: 7 }, new Date(2026, 10, 30, 7, 0))).toEqual(new Date(2026, 10, 30, 23, 0));
+    expect(nextSandboxStart({ sandboxFromHour: 9, sandboxToHour: 17 }, new Date(2026, 10, 30, 18, 0))).toEqual(new Date(2026, 11, 1, 9, 0));
+    expect(nextSandboxStart({ sandboxFromHour: 0, sandboxToHour: 0 }, new Date(2026, 10, 29, 12, 0))).toBeNull();
+
+    const hour = new Date().getHours();
+    const w = world({ factor: { "coding agent": 0.9 }, config: { sandboxFromHour: (hour + 2) % 24, sandboxToHour: (hour + 3) % 24 } });
+    await drive(w);
+    expect(w.calls).toHaveLength(0);
+    expect(w.checksRun()).toBe(1); // the checks call no model, so they do not wait
+    expect(listTasks(w.db, { role: "judge" })[0]!.error).toMatch(/sandbox rounds start between/);
+  });
+
+  it("a branch that edits its judge, the lab, CI or a version is rejected before anything is measured", async () => {
+    for (const file of ["scripts/sandbox/tasks/coding-fix.ts", "scripts/lib/claude-harness.ts", "scripts/real-bill-test.ts", "lab/autolab/pipeline.ts", ".github/workflows/ci.yml", "packages/cli/package.json", "docs/site/dist/index.html"]) {
+      expect(PROTECTED_PATHS.some((pattern) => pattern.test(file)), file).toBe(true);
+    }
+    expect(PROTECTED_PATHS.some((pattern) => pattern.test("packages/sdk-js/src/reduce-request.ts"))).toBe(false);
+    const w = world({ changed: ["packages/sdk-js/src/lever.ts", "scripts/sandbox/report.ts"] });
+    await drive(w, { until: () => settled(w) });
+    expect(listExperiments(w.db)[0]).toMatchObject({ status: "rejected" });
+    expect(listExperiments(w.db)[0]!.failureReason).toMatch(/protected paths: scripts\/sandbox\/report\.ts/);
+    expect(w.calls).toHaveLength(0);
+    expect(w.checksRun()).toBe(0);
+  });
+
+  it("a branch that fails its own checks is not put through the sandbox", async () => {
+    const w = world({ checks: [{ name: "install and build", ok: true, detail: "" }, { name: "tests", ok: false, detail: "1 failed" }] });
+    await drive(w, { until: () => settled(w) });
+    expect(listExperiments(w.db)[0]!.failureReason).toMatch(/does not pass its checks: tests \(1 failed\)/);
+    expect(w.calls).toHaveLength(0);
+    expect(w.deadEnds).toHaveLength(0); // nothing was measured, so nothing is called a dead end
+  });
+
+  it("a builder with nothing worth building, or whose agent fails, closes the experiment without a retry", async () => {
+    const blocked = world({ build: () => ({ ...BUILT, committed: false, blocked: "the cached prefix is already stable" }) });
+    await drive(blocked, { until: () => settled(blocked) });
+    expect(listExperiments(blocked.db)[0]!.failureReason).toMatch(/nothing worth building: the cached prefix is already stable/);
+    expect(blocked.calls).toHaveLength(0);
+
+    const broke = world({ build: () => ({ ok: false, error: "the agent ended with error_max_budget_usd", retryable: false, usage: { costUsd: 6 } }) });
+    await drive(broke, { until: () => settled(broke) });
+    expect(broke.prompts).toHaveLength(1);
+    expect(listExperiments(broke.db)[0]!.failureReason).toMatch(/build agent did not finish: the agent ended with error_max_budget_usd/);
+    expect(listTasks(broke.db, { role: "build" })[0]!.status).toBe("dead");
+    expect(spendToday(broke.db).usd).toBeCloseTo(6);
+  });
+
+  it("an experiment whose task died is closed, so it cannot hold the loop for ever", () => {
+    const w = world();
+    enqueue(w.db, { kind: "diagnose.sandbox", role: "diagnose", title: "seed" }, T0);
+    return workOnce(w.db, "w1", ["diagnose"], w.deps).then(() => {
+      const first = generateWork(w.db, w.deps, loadConfig(w.db));
+      const build = claim(w.db, "w9", ["build"])!;
+      fail(w.db, build.id, "w9", "no heartbeat for more than 180s", { retryable: false, outcome: "stalled" });
+      const next = generateWork(w.db, w.deps, loadConfig(w.db));
+      expect(next.closed).toBe(1);
+      expect(listExperiments(w.db).find((entry) => entry.id === first.started)).toMatchObject({ status: "failed" });
+      expect(listExperiments(w.db).find((entry) => entry.id === first.started)!.failureReason).toMatch(/ended without a result: no heartbeat/);
+      expect(next.started).toBeDefined(); // and the loop moves on
+    });
+  });
+
+  it("with no sandbox rows the loop is idle: it calls no agent and no sandbox, and says why", async () => {
+    const w = world({ hand: [] });
+    await drive(w);
+    expect(w.prompts).toHaveLength(0);
+    expect(w.calls).toHaveLength(0);
+    expect(listExperiments(w.db)).toHaveLength(0);
+    expect(orchestratorState(w.db).idle).toMatch(/no rows to diagnose from/);
+    expect(listTasks(w.db).map((task) => task.kind)).toEqual(["diagnose.sandbox"]);
+  });
+
+  it("a lever proposed by hand goes first and is judged the same way", async () => {
+    const w = world({ factor: { "document Q&A": 0.9 } });
+    proposeLever(w.db, { workload: "document Q&A", lever: "strip repeated document chunks", expectedSavingPercent: 5 });
+    await drive(w, { until: () => settled(w) });
+    expect(w.prompts[0]).toMatch(/THE LEVER TO BUILD \(proposed by a human/);
+    expect(w.prompts[0]).toContain("strip repeated document chunks");
+    expect(w.calls[0]!.tasks).toEqual(["doc-qa"]);
+    expect(listExperiments(w.db)[0]!.status).toBe("pr_ready");
   });
 });
+
+const db_count = (db: Database, table: string): number => Number(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n);
 
 describe.skipIf(!sqliteAvailable())("the orchestrator", () => {
-  const scheduling = { baselineRef: () => "base000", createWorktree: (id: string) => ({ worktree: `/w/${id}`, branch: `autolab/${id}` }) };
-
-  it("generates work when the queue is empty and starts workers only within its limits", () => {
-    const db = memory();
-    const started: RoleId[][] = [];
-    const result = tick(db, scheduling, (roles) => { started.push(roles); return true; }, T0);
-    expect(result.generated.scouted).toBe(true);
-    expect(result.generated.maintained).toBe(true);
-    // Two tasks are ready (scout, maintainer) and two worker slots exist.
-    expect(result.started).toBe(2);
-    expect(orchestratorState(db, later(10)).alive).toBe(true);
-    expect(orchestratorState(db, later(500)).alive).toBe(false);
+  it("starts nothing while paused", () => {
+    const w = world();
+    saveConfig(w.db, { paused: true });
+    let started = 0;
+    const result = tick(w.db, w.deps, () => { started += 1; return true; });
+    expect(started).toBe(0);
+    expect(result.generated.idle).toBe("paused");
+    expect(queueCounts(w.db).queued).toBe(0);
+    expect(startableRoles(w.db, loadConfig(w.db))).toEqual({ roles: [], reason: "paused" });
   });
 
-  it("stops starting agent work once the day's budget or run limit is reached, and says why once", () => {
-    const db = memory();
-    saveConfig(db, { dailyBudgetUsd: 1 });
-    const task = enqueue(db, { kind: "scout.discover", role: "scout", title: "spend" }, T0).task;
-    claim(db, "w", ["scout"], T0);
-    complete(db, task.id, "w", {}, { costUsd: 1.5 }, later(1));
-    enqueue(db, { kind: "scout.discover", role: "scout", title: "next" }, later(2));
-    const allowed = startableRoles(db, loadConfig(db), later(3));
-    expect(allowed.roles).toEqual(["evaluator", "maintainer"]); // code roles cost nothing and still run
-    expect(allowed.reason).toMatch(/daily budget/);
-    const first = tick(db, scheduling, () => true, later(4));
-    tick(db, scheduling, () => true, later(5));
-    expect(first.heldBack).toMatch(/daily budget/);
-    expect(db.prepare("SELECT COUNT(*) AS n FROM activity WHERE kind = 'orchestrator.held'").get()!.n).toBe(1);
-    // The next day the budget is fresh.
-    expect(startableRoles(db, loadConfig(db), "2026-11-25T00:00:01.000Z").roles).toContain("scout");
-    saveConfig(db, { dailyBudgetUsd: 100, dailyAgentRuns: 1 });
-    expect(startableRoles(db, loadConfig(db), later(6)).reason).toMatch(/daily limit/);
+  it("queues the diagnosis first and starts a worker for it; it never queues open-ended research", () => {
+    const w = world();
+    let started = 0;
+    const result = tick(w.db, w.deps, () => { started += 1; return true; });
+    expect(result.generated.diagnosed).toBe(true);
+    expect(started).toBe(1);
+    expect(listTasks(w.db).map((task) => task.kind)).toEqual(["diagnose.sandbox"]);
+    tick(w.db, w.deps, () => true);
+    expect(listTasks(w.db)).toHaveLength(1); // the same rows are not diagnosed twice
   });
 
-  it("starts nothing while paused, and at most one agent at a time by default", () => {
-    const db = memory();
-    saveConfig(db, { paused: true });
-    expect(tick(db, scheduling, () => true, T0).started).toBe(0);
-    expect(queueCounts(db).queued).toBe(0); // paused: no work is generated either
-    saveConfig(db, { paused: false });
-    enqueue(db, { kind: "scout.discover", role: "scout", title: "a" }, T0);
-    enqueue(db, { kind: "research.investigate", role: "researcher", title: "b" }, T0);
-    claim(db, "w1", ["scout"], T0);
-    expect(startableRoles(db, loadConfig(db), T0).roles).toEqual(["evaluator", "maintainer"]);
-    expect(DEFAULT_CONFIG.maxAgentWorkers).toBe(1);
+  it("stops starting the build agent once the day's run limit or budget is reached; code roles carry on", () => {
+    const w = world({ config: { dailyAgentRuns: 0 } });
+    const limited = startableRoles(w.db, loadConfig(w.db));
+    expect(limited.roles).toEqual(["diagnose", "judge"]);
+    expect(limited.reason).toMatch(/daily limit/);
   });
 
-  it("a worker claims one task, runs it and records the outcome; a crash is recorded and retried", async () => {
-    const db = memory();
-    const { deps } = world({ scout: SCOUT });
-    enqueue(db, { kind: "scout.discover", role: "scout", title: "go", payload: { focus: "x" } }, T0);
-    const ran = await workOnce(db, "worker-1", ["scout"], deps);
-    expect(ran!.kind).toBe("scout.discover");
-    expect(getTask(db, ran!.id)!.status).toBe("succeeded");
-    expect(listFindings(db)).toHaveLength(1);
-    expect(await workOnce(db, "worker-1", ["scout"], deps)).toBeUndefined();
-
-    const crashing: PipelineDeps = { ...deps, runAgent: () => { throw new Error("worker exploded"); } };
-    const queued = enqueue(db, { kind: "scout.discover", role: "scout", title: "boom", payload: { focus: "y" } }).task;
-    await workOnce(db, "worker-2", ["scout"], crashing);
-    expect(getTask(db, queued.id)!.status).toBe("queued");
-    expect(getTask(db, queued.id)!.error).toMatch(/worker exploded/);
+  it("a lab-wide hold outranks everything that uses the login, and ends by itself", () => {
+    const w = world();
+    setHold(w.db, later(3_600), "the login reached its usage limit", T0);
+    expect(startableRoles(w.db, loadConfig(w.db), later(60)).roles).toEqual(["diagnose"]);
+    expect(startableRoles(w.db, loadConfig(w.db), later(3_601)).roles).toEqual(ROLE_IDS);
+    setHold(w.db, later(1_800), "a shorter one", T0); // never shortens a hold in force
+    expect(activeHold(w.db, later(60))!.until).toBe(later(3_600));
   });
 
-  it("every task kind has exactly one role, and no agent role is given more than it needs", () => {
-    for (const kind of ["scout.discover", "research.investigate", "design.hypothesise", "build.implement", "redteam.review", "evaluate.benchmark", "pr.prepare", "maintain.monitor"]) {
-      expect(roleForKind(kind), kind).toBeDefined();
-    }
-    expect(ROLE_IDS).toHaveLength(7);
-    // Only the Builder may edit; only the Builder and the Red Team may run commands; nobody may push or merge.
-    for (const id of ROLE_IDS) {
-      const role = ROLES[id];
-      const canEdit = role.tools.includes("Edit") || role.tools.includes("Write");
-      expect(canEdit, id).toBe(id === "builder");
-      expect(role.shell.length > 0, id).toBe(id === "builder" || id === "red-team");
-      expect(role.shell.join(" ")).not.toMatch(/push|merge|gh |rm |curl|npm publish/);
-      expect(role.budgetUsd).toBeLessThanOrEqual(6);
-    }
-    expect(ROLES.evaluator.runtime).toBe("code");
-    expect(ROLES.maintainer.runtime).toBe("code");
-    expect(ROLES["red-team"].tools).not.toContain("Edit");
+  it("reads only the settings that still exist, and defaults to one build at a time and overnight sandbox rounds", () => {
+    const db = memory();
+    db.prepare("INSERT INTO settings (key, value) VALUES ('orchestrator.config', ?)").run(JSON.stringify({ paused: true, maintainerEveryMinutes: 5, dailyBudgetUsd: 15 }));
+    const config = loadConfig(db);
+    expect(config).toMatchObject({ paused: true, dailyBudgetUsd: 15, judgeRounds: 4, maxAgentWorkers: 1, sandboxFromHour: 23, sandboxToHour: 7 });
+    expect("maintainerEveryMinutes" in config).toBe(false);
+    expect(DEFAULT_CONFIG.sandboxRunsPerHour).toBeLessThan(40); // under the sandbox's own default, to leave room for runs made by hand
+  });
+
+  it("there are three roles: only the builder thinks, and every task kind has exactly one role", () => {
+    expect(ROLE_IDS).toEqual(["diagnose", "build", "judge"]);
+    expect(ROLE_IDS.filter((id) => ROLES[id].runtime === "agent")).toEqual(["build"]);
+    expect(ROLE_IDS.filter((id) => ROLES[id].usesLogin)).toEqual(["build", "judge"]);
+    for (const kind of ["diagnose.sandbox", "build.lever", "judge.sandbox"]) expect(roleForKind(kind), kind).toBeDefined();
+    expect(roleForKind("scout.discover")).toBeUndefined();
+    expect(ROLES.build.maxAttempts).toBe(1);
+  });
+
+  it("a task put back is not a failure: no attempt is spent and it waits for its time", () => {
+    const db = memory();
+    const { task } = enqueue(db, { kind: "judge.sandbox", role: "judge", title: "j", maxAttempts: 3 }, T0);
+    claim(db, "w1", ["judge"], T0);
+    expect(defer(db, task.id, "w2", later(600), "not yours")).toBe(false);
+    expect(defer(db, task.id, "w1", later(600), "the login reached its usage limit", { at: later(5) })).toBe(true);
+    expect(getTask(db, task.id)).toMatchObject({ status: "queued", attempts: 0, runAfter: later(600) });
+    expect(claim(db, "w1", ["judge"], later(599))).toBeUndefined();
+    expect(claim(db, "w1", ["judge"], later(600))!.attempts).toBe(1);
+  });
+
+  it("retires the earlier roles' waiting work without deleting it", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "autolab-")), "lab.db");
+    let db = openStore(path);
+    enqueue(db, { kind: "scout.discover", role: "scout", title: "old" }, T0);
+    enqueue(db, { kind: "diagnose.sandbox", role: "diagnose", title: "new" }, T0);
+    (db as unknown as { exec: (sql: string) => void }).exec("PRAGMA user_version = 1");
+    (db as unknown as { close: () => void }).close();
+    db = openStore(path);
+    const byKind = Object.fromEntries(listTasks(db).map((task) => [task.kind, task.status]));
+    expect(byKind).toEqual({ "scout.discover": "cancelled", "diagnose.sandbox": "queued" });
   });
 });
 
 describe.skipIf(!sqliteAvailable())("the dashboard and the validated-optimisation count", () => {
-  it("an empty lab shows zeros and an empty log, not examples", () => {
+  it("an empty lab shows zeros and no examples", () => {
     const data = dashboardData(memory(), T0) as Record<string, any>;
-    expect(data.orchestrator.alive).toBe(false);
-    expect(data.performance.validatedThisWeek).toBe(0);
-    expect(data.performance.validatedTotal).toBe(0);
-    expect(data.research.recent).toEqual([]);
+    expect(data.performance).toMatchObject({ validatedThisWeek: 0, validatedTotal: 0, awaitingApproval: 0 });
+    expect(data.diagnosis).toBeNull();
     expect(data.activity).toEqual([]);
-    expect(data.workforce).toHaveLength(7);
-    for (const worker of data.workforce) expect(worker.state).toBe("idle");
+    expect(data.workforce.map((entry: { role: string }) => entry.role)).toEqual(["diagnose", "build", "judge"]);
   });
 
-  it("counts an optimisation only once a human has merged it; an open pull request is 'awaiting approval'", async () => {
-    const db = memory();
-    let merged = false;
-    const base = world({ scout: SCOUT, researcher: RESEARCH, designer: DESIGN, builder: BUILD, "red-team": REDTEAM_PASS }, { prUrl: "https://example.invalid/pull/7" });
-    const deps: PipelineDeps = { ...base.deps, isMerged: () => merged };
-    await drain(db, deps, 7);
+  it("counts an optimisation only once the sandbox passed it on every workload and a human merged it", async () => {
+    const w = world({ factor: { "coding agent": 0.9 } });
+    await drive(w, { until: () => settled(w) });
+    const [experiment] = listExperiments(w.db);
+    expect(validatedOptimisations(w.db)).toEqual([]);
+    expect((dashboardData(w.db) as Record<string, any>).performance.awaitingApproval).toBe(1);
 
-    let data = dashboardData(db) as Record<string, any>;
-    expect(data.performance.validatedTotal).toBe(0); // evaluated, challenged, PR open: still not counted
-    expect(data.performance.awaitingApproval).toBe(1);
-    expect(data.engineering.byStatus).toEqual({ pr_open: 1 });
-    expect(data.experiments.byStatus).toEqual({ pr_open: 1 });
-    expect(data.workforce.find((worker: any) => worker.role === "builder").succeeded).toBe(1);
-    expect(data.activity.length).toBeGreaterThan(10);
-
-    // The Maintainer sees nothing merged yet...
-    const { runTask } = await import("./pipeline.js");
-    const monitor = (): ReturnType<typeof runTask> => {
-      const task = enqueue(db, { kind: "maintain.monitor", role: "maintainer", title: "monitor" }).task;
-      claim(db, "m", ["maintainer"], new Date(Date.now() + 1_000).toISOString());
-      return runTask(db, { ...task, status: "running" }, deps);
-    };
-    await monitor();
-    expect(validatedOptimisations(db)).toEqual([]);
-
-    // ...then a human merges the pull request, and the next monitoring pass records it.
-    merged = true;
-    await monitor();
-    const validated = validatedOptimisations(db);
+    w.merged.add(experiment!.headRef!); // a human merged it; the next diagnosis notices
+    enqueue(w.db, { kind: "diagnose.sandbox", role: "diagnose", title: "look again", priority: 99 });
+    await workOnce(w.db, "w1", ["diagnose"], w.deps);
+    const validated = validatedOptimisations(w.db);
     expect(validated).toHaveLength(1);
-    expect(validated[0]!.measuredImprovement).toBeCloseTo(10, 6);
-    expect(validated[0]!.costUnitsSaved).toBe(100); // 1,000 -> 900 on agent-loop, rag unchanged
-    expect(validated[0]!.basis).toBe("SIMULATOR");
-    data = dashboardData(db) as Record<string, any>;
-    expect(data.performance.validatedTotal).toBe(1);
-    expect(data.performance.validatedThisWeek).toBe(1);
-    expect(data.performance.awaitingApproval).toBe(0);
-    expect(listExperiments(db)[0]!.status).toBe("merged");
+    expect(validated[0]).toMatchObject({ workload: "coding agent", basis: "SANDBOX", experimentId: experiment!.id });
+    expect(validated[0]!.savedPoints).toBeGreaterThan(5);
+    expect(validated[0]!.weightedSavedPoints!).toBeGreaterThan(3);
+    const data = dashboardData(w.db) as Record<string, any>;
+    expect(data.performance).toMatchObject({ validatedThisWeek: 1, validatedTotal: 1, awaitingApproval: 0 });
+    expect(data.diagnosis.text).toMatch(/Where the cost sits/);
+
+    // A pass that is not a full sandbox round never counts, whatever else is true of it.
+    w.db.prepare("UPDATE experiments SET evaluation = ? WHERE id = ?").run(JSON.stringify({ ...experiment!.evaluation, basis: "SIMULATOR" }), experiment!.id);
+    expect(validatedOptimisations(w.db)).toEqual([]);
   });
 
   it("weeks start on Monday (UTC)", () => {
-    expect(weekOf("2026-11-25T10:00:00.000Z")).toBe("2026-11-23");
-    expect(weekOf("2026-11-23T00:00:00.000Z")).toBe("2026-11-23");
-    expect(weekOf("2026-11-29T23:59:59.000Z")).toBe("2026-11-23");
+    expect(weekOf("2026-11-29T23:59:00.000Z")).toBe("2026-11-23");
     expect(weekOf("2026-11-30T00:00:00.000Z")).toBe("2026-11-30");
   });
 });
 
-describe("how an agent is run", () => {
-  it("every agent runs with a schema, a dollar ceiling and only its own tools, and never with permission checks bypassed", () => {
-    for (const id of ROLE_IDS.filter((role) => ROLES[role].runtime === "agent")) {
-      const args = agentArguments(ROLES[id]);
-      const value = (name: string): string => args[args.indexOf(name) + 1]!;
-      expect(value("--permission-mode"), id).toBe("dontAsk");
-      expect(args.join(" "), id).not.toMatch(/bypassPermissions|dangerously/);
-      expect(Number(value("--max-budget-usd")), id).toBe(ROLES[id].budgetUsd);
-      expect(JSON.parse(value("--json-schema")), id).toEqual(ROLES[id].outputSchema);
-      expect(value("--tools").split(","), id).toEqual(ROLES[id].tools);
-      expect(args, id).toContain("--no-session-persistence");
-    }
-    // The read-only roles get no shell at all.
-    for (const id of ["scout", "researcher", "designer"] as const) {
-      expect(agentArguments(ROLES[id]).join(" ")).not.toContain("Bash");
-    }
-    expect(agentArguments(ROLES.builder)).toContain("Bash(git commit:*)");
-    expect(agentArguments(ROLES.builder).join(" ")).not.toMatch(/git push|gh pr/);
+describe("how the build agent is run", () => {
+  it("runs with a schema, a dollar ceiling and only its own tools, and never with permission checks bypassed", () => {
+    const args = agentArguments(ROLES.build);
+    expect(args[args.indexOf("--permission-mode") + 1]).toBe("dontAsk");
+    expect(args[args.indexOf("--max-budget-usd") + 1]).toBe("6");
+    expect(args).toContain("--json-schema");
+    expect(args).toContain("Bash(git commit:*)");
+    const joined = args.join(" ");
+    expect(joined).not.toMatch(/dangerously|bypassPermissions/);
+    expect(args.filter((arg) => /^Bash\(/.test(arg)).some((arg) => /push|merge|gh |sandbox|optimise/.test(arg))).toBe(false);
+    expect(args[args.indexOf("--tools") + 1]).not.toMatch(/WebSearch|WebFetch/);
+  });
+
+  it("recognises the usage limit however the CLI reports it", () => {
+    const message = "You've hit your session limit · resets 1am (Europe/London)";
+    expect(usageLimitOf({ is_error: true, api_error_status: 429, result: message })).toBe(message);
+    // The shape that had the Scout started 49 times: a "success" with no structured answer.
+    expect(usageLimitOf({ is_error: false, result: message })).toBe(message);
+    expect(usageLimitOf({ is_error: false, result: "{}", structured_output: { lever: "x" } })).toBeUndefined();
+    expect(usageLimitOf({ is_error: false, result: `I reached your goal within the limit you set. ${"More detail. ".repeat(60)}` })).toBeUndefined();
+    expect(usageLimitOf(undefined)).toBeUndefined();
   });
 });
 
+describe("the dead-ends page", () => {
+  it("is created with its header, appended to in order, and dated", () => {
+    const brain = mkdtempSync(join(tmpdir(), "brain-"));
+    const first = writeDeadEnd(brain, "## 2026-11-29 · lever A\n\nnumbers A", "2026-11-29", "/nowhere");
+    writeDeadEnd(brain, "## 2026-11-30 · lever B\n\nnumbers B", "2026-11-30", "/nowhere");
+    expect(first.path).toBe(join(brain, "product/lab-dead-ends.md"));
+    const text = readFileSync(first.path, "utf8");
+    expect(text).toMatch(/^---\ntitle: Lab dead ends/);
+    expect(text).toMatch(/^updated: 2026-11-30$/m);
+    expect(text).not.toMatch(/^updated: 2026-11-29$/m);
+    expect(text.indexOf("lever A")).toBeGreaterThan(0);
+    expect(text.indexOf("lever A")).toBeLessThan(text.indexOf("lever B"));
+  });
+
+  it("is kept in the lab's own folder when the brain is not found, and says so", () => {
+    const fallback = join(mkdtempSync(join(tmpdir(), "lab-")), "dead-ends.md");
+    const written = writeDeadEnd(undefined, "## 2026-11-29 · lever A", "2026-11-29", fallback);
+    expect(written.path).toBe(fallback);
+    expect(readFileSync(fallback, "utf8")).toContain("lever A");
+    expect(written.note).toMatch(/by hand/);
+  });
+});
