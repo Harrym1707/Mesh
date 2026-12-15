@@ -11,6 +11,7 @@ import type { Task, TaskDefinition } from "../types.js";
 import { batchClassify } from "./batch-classify.js";
 import { codingFix } from "./coding-fix.js";
 import { docQa, docQaSmall } from "./doc-qa.js";
+import { helperBuild } from "./helper-build.js";
 import { helperTeam } from "./helper-team.js";
 import { leanControl } from "./lean-control.js";
 import { RULE_TASKS } from "./rules.js";
@@ -28,8 +29,9 @@ export const TASKS: readonly Task[] = [
   entry(leanControl, 6),
   // Weight zero: never drawn and not part of --all. Run it by name (--tasks doc-qa-small).
   entry(docQaSmall, 0),
-  // Weight zero: it costs many times any other task here, so it runs only when asked for by name.
+  // Weight zero: they cost many times any other task here, so they run only when asked for by name.
   entry(helperTeam, 0),
+  entry(helperBuild, 0),
   // Weight zero: these stand for no share of spend. They ask whether the agent still keeps its
   // working rules, which is what a lossy lever puts at risk. Run them by name, or all with --tasks rules.
   ...RULE_TASKS.map((task) => entry(task, 0)),

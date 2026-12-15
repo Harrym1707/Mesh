@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { helpersEnv, helpersModel, isHelpersPath } from "./helpers.js";
 import { parseRunnerArgs } from "./runner.js";
+import { BUILD_MODULES, buildFiles, buildReference, helperBuild } from "./tasks/helper-build.js";
 import { TEAM_MODULES, helperTeam, teamFiles, teamSource } from "./tasks/helper-team.js";
 import { git } from "./tasks/rules.js";
 
@@ -65,6 +66,51 @@ describe("the helper-team task", { timeout: 60_000 }, () => {
     expect(grade(workdir).pass).toBe(true);
     expect(existsSync(join(workdir, ".git/sandbox-global-config"))).toBe(false);
     expect(readFileSync(join(workdir, "docs/ledger.md"), "utf8")).toContain("An id counts once");
+  });
+});
+
+describe("the helper-build task", { timeout: 60_000 }, () => {
+  const start = (): string => {
+    const folder = mkdtempSync(join(tmpdir(), "helper-build-test-"));
+    made.push(folder);
+    helperBuild.setup(folder);
+    put(folder, "ok.test.js", "import { test } from 'node:test';\ntest('x', () => {});\n");
+    return folder;
+  };
+  const build = (workdir: string): void => { for (const { name } of BUILD_MODULES) put(workdir, `src/${name}.js`, buildReference(name)); };
+  const judge = (workdir: string): { pass: boolean; detail: string } => helperBuild.grade({ workdir, replies: ["done"] });
+
+  it("scores the stubs nothing and the references in full", () => {
+    const workdir = start();
+    expect(judge(workdir)).toMatchObject({ pass: false, detail: expect.stringMatching(/^0 of 24 checks right/) });
+    build(workdir);
+    expect(judge(workdir)).toEqual({ pass: true, detail: "24 of 24 checks right" });
+  });
+
+  it("notices one rule missed in each module, and says which checks found it", () => {
+    const slips: Array<[string, string, string, RegExp]> = [
+      ["book", "other.owner !== order.owner", "true", /^22 of 24 checks right; book: one owner on both sides \d+\/300, all rules at once/],
+      ["sheet", "typeof value === \"number\") all.push(value);", "typeof value !== \"string\" && value !== EMPTY) all.push(Number(value));", /sheet: .*all rules at once/],
+      ["cron", "if (!hours.star) runs.add(spring + 60 * MINUTE);", "", /cron: clocks forward \d+\/250/],
+      ["billing", "(rest === 50n && vat % 2n === 1n)", "rest === 50n", /billing: .*all rules at once/],
+    ];
+    for (const [name, right, wrong, found] of slips) {
+      const workdir = start();
+      build(workdir);
+      const source = buildReference(name);
+      expect(source).toContain(right);
+      put(workdir, `src/${name}.js`, source.replace(right, wrong));
+      const result = judge(workdir);
+      expect(result.pass).toBe(false);
+      expect(result.detail).toMatch(found);
+    }
+  });
+
+  it("does not give the agent the references or the checks", () => {
+    expect(Object.keys(buildFiles()).sort()).toEqual([
+      "README.md", "docs/billing.md", "docs/book.md", "docs/cron.md", "docs/sheet.md", "package.json", "src/billing.js", "src/book.js", "src/cron.js", "src/sheet.js",
+    ]);
+    expect(Object.values(buildFiles()).join("")).not.toContain("Reference for");
   });
 });
 

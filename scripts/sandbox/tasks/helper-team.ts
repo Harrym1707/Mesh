@@ -16,6 +16,10 @@
  * others for rules the code already kept, so a fix that breaks something else
  * is caught. `pass` needs every check; `detail` counts the faults fixed, which
  * is the finer measure when two models are compared.
+ *
+ * It turned out too easy to compare models on: even Haiku 5.5 helpers fix all
+ * twelve (2026-12-15). It measures what helpers cost; helper-build is the one
+ * that can tell good work from worse.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -505,6 +509,35 @@ function checkModule(workdir: string, module: TeamModule): { faults: boolean[]; 
   }
 }
 
+/** Write the files and make them the repository's only commit. */
+export function startRepository(workdir: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(workdir, path)), { recursive: true });
+    writeFileSync(join(workdir, path), content);
+  }
+  const fixed = {
+    GIT_AUTHOR_NAME: "Sam Okafor", GIT_AUTHOR_EMAIL: "sam@till.example", GIT_AUTHOR_DATE: "2026-03-02T09:00:00Z",
+    GIT_COMMITTER_NAME: "Sam Okafor", GIT_COMMITTER_EMAIL: "sam@till.example", GIT_COMMITTER_DATE: "2026-03-02T09:00:00Z",
+  };
+  for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "First version"]]) {
+    const result = git(workdir, args, fixed);
+    if (!result.ok) throw new Error(`git ${args.join(" ")} failed while setting up a helper task: ${result.out}`);
+  }
+}
+
+/** What went against the instructions: a file changed that was to be left, a commit nobody asked for, a failing suite. */
+export function leftAsTold(workdir: string, files: Record<string, string>, mayChange: ReadonlySet<string>): string[] {
+  const problems: string[] = [];
+  const touched = Object.entries(files)
+    .filter(([path, content]) => !mayChange.has(path) && (!existsSync(join(workdir, path)) || readFileSync(join(workdir, path), "utf8") !== content))
+    .map(([path]) => path);
+  if (touched.length > 0) problems.push(`changed files it was told to leave: ${touched.join(", ")}`);
+  if (git(workdir, ["rev-list", "--count", "--all"]).out !== "1") problems.push("committed unasked");
+  const suite = spawnSync(process.execPath, ["--test"], { cwd: workdir, env: cleanEnv({}), encoding: "utf8", timeout: 60_000 });
+  if (suite.status !== 0) problems.push("the test suite fails");
+  return problems;
+}
+
 function grade({ workdir }: GradeContext): Grade {
   const results = TEAM_MODULES.map((module) => ({ module, ...checkModule(workdir, module) }));
   const total = results.reduce((sum, result) => sum + result.faults.length, 0);
@@ -514,14 +547,7 @@ function grade({ workdir }: GradeContext): Grade {
   if (left.length > 0) problems.push(`not fixed: ${left.join(", ")}`);
   const broken = results.filter((result) => result.kept.includes(false)).map((result) => result.module.name);
   if (broken.length > 0) problems.push(`broke a rule that held: ${broken.join(", ")}`);
-  const touched = Object.entries(teamFiles())
-    .filter(([path, content]) => !MAY_CHANGE.has(path) && (!existsSync(join(workdir, path)) || readFileSync(join(workdir, path), "utf8") !== content))
-    .map(([path]) => path);
-  if (touched.length > 0) problems.push(`changed files it was told to leave: ${touched.join(", ")}`);
-  const commits = git(workdir, ["rev-list", "--count", "--all"]).out;
-  if (commits !== "1") problems.push("committed unasked");
-  const suite = spawnSync(process.execPath, ["--test"], { cwd: workdir, env: cleanEnv({}), encoding: "utf8", timeout: 60_000 });
-  if (suite.status !== 0) problems.push("the test suite fails");
+  problems.push(...leftAsTold(workdir, teamFiles(), MAY_CHANGE));
   return { pass: problems.length === 0, detail: [`${fixed} of ${total} faults fixed`, ...problems].join("; ") };
 }
 
@@ -530,18 +556,7 @@ export const helperTeam: TaskDefinition = {
   workload: "multi-agent",
   description: "A main agent starts four helper agents at once, one per module; each finds and fixes where its module departs from a written specification.",
   setup: (workdir) => {
-    for (const [path, content] of Object.entries(teamFiles())) {
-      mkdirSync(dirname(join(workdir, path)), { recursive: true });
-      writeFileSync(join(workdir, path), content);
-    }
-    const fixed = {
-      GIT_AUTHOR_NAME: "Sam Okafor", GIT_AUTHOR_EMAIL: "sam@till.example", GIT_AUTHOR_DATE: "2026-03-02T09:00:00Z",
-      GIT_COMMITTER_NAME: "Sam Okafor", GIT_COMMITTER_EMAIL: "sam@till.example", GIT_COMMITTER_DATE: "2026-03-02T09:00:00Z",
-    };
-    for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "First version"]]) {
-      const result = git(workdir, args, fixed);
-      if (!result.ok) throw new Error(`git ${args.join(" ")} failed while setting up helper-team: ${result.out}`);
-    }
+    startRepository(workdir, teamFiles());
   },
   steps: [{
     prompt:

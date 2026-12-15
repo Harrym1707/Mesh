@@ -105,9 +105,9 @@ describe("fixtures are a pure function of their seed", () => {
     // The rule-keeping tasks (rules.test.ts) are registered too, all at weight zero under one workload.
     const spend = TASKS.filter((task) => !task.id.startsWith("rule-"));
     expect(Object.fromEntries(spend.map((task) => [task.id, task.weight]))).toEqual({
-      "coding-fix": 25, "doc-qa": 12, "support-chat": 10, "tool-heavy": 12, "batch-classify": 6, "lean-control": 6, "doc-qa-small": 0, "helper-team": 0,
+      "coding-fix": 25, "doc-qa": 12, "support-chat": 10, "tool-heavy": 12, "batch-classify": 6, "lean-control": 6, "doc-qa-small": 0, "helper-team": 0, "helper-build": 0,
     });
-    expect(new Set(spend.map((task) => task.workload)).size).toBe(8);
+    expect(new Set(spend.map((task) => task.workload)).size).toBe(9);
     expect(weightedTasks().map((task) => task.id)).not.toContain("doc-qa-small");
     // The probe is the smallest document the default model caches (4,096 tokens), with one resumed step.
     expect(docFixture(undefined, SMALL).document.length / 4).toBeGreaterThan(4_500);
