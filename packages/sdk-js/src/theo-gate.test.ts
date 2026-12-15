@@ -75,6 +75,37 @@ describe("Theo gate — proving candidates on real traffic", () => {
     expect(calls).toBeGreaterThan(0);
   });
 
+  it("proves a lever with the parameters it was given, and the proof carries them", async () => {
+    const idOf = (name: string): string => `id-of-${name}`;
+    const sent: unknown[] = [];
+    const recording = async (request: unknown): Promise<unknown> => { sent.push(request); return sizedCall(request); };
+    const params = { toolIds: ["id-of-fetch"] };
+    const { proofs } = await proveCandidates({
+      levers: ["tool-schema-description-trim"],
+      params: { "tool-schema-description-trim": params },
+      toolIdOf: idOf,
+      requests: makeRequests(4),
+      call: recording,
+      price: PRICE,
+      now: LATER,
+    });
+    expect(proofs).toHaveLength(1);
+    expect(proofs[0]!.params).toEqual(params);
+    // What was replayed trimmed `fetch` and left `search` whole.
+    const original = (makeRequests(1)[0] as { tools: Array<{ name: string; description: string }> }).tools;
+    const candidate = sent.map((request) => (request as { tools: Array<{ name: string; description: string }> }).tools)
+      .find((tools) => tools.some((tool) => tool.description.length < original.find((o) => o.name === tool.name)!.description.length))!;
+    expect(candidate.find((tool) => tool.name === "search")!.description).toBe(original[0]!.description);
+    expect(candidate.find((tool) => tool.name === "fetch")!.description.length).toBeLessThan(original[1]!.description.length);
+
+    // Without the key the ids match nothing, so nothing is saved and nothing is proven.
+    const blind = await proveCandidates({
+      levers: ["tool-schema-description-trim"], params: { "tool-schema-description-trim": params },
+      requests: makeRequests(4), call: sizedCall, price: PRICE, now: LATER,
+    });
+    expect(blind.proofs).toEqual([]);
+  });
+
   it("rejects a candidate when the grader shows a quality drop beyond budget", async () => {
     const { proofs, rejections } = await proveCandidates({
       levers: ["tool-schema-description-trim"],

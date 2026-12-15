@@ -44,6 +44,8 @@ export type StepCall = {
    * writes its own entries on its first run and reads only those on its repeat.
    */
   tag?: string;
+  /** What a rival path adds to the call: text for the system prompt, or a settings file carrying its hook. */
+  rival?: { prompt?: string; settingsFile?: string };
 };
 
 /** The line a tag becomes. A fixed number of common words, so it is the same size on every path. */
@@ -56,9 +58,15 @@ export function claudeArgs(call: StepCall): string[] {
   // The tag leads the task's own system prompt. Claude Code's own prompt cannot
   // be led by anything, so there the tag is appended to it: the prompt's cache
   // entry is still the path's own, though the tools ahead of it stay shared.
-  if (step.system.mode === "replace") args.push("--system-prompt", tag === null ? step.system.text : `${tag}\n\n${step.system.text}`);
-  if (step.system.mode === "append") args.push("--append-system-prompt", tag === null ? step.system.text : `${tag}\n\n${step.system.text}`);
-  if (step.system.mode === "default" && tag !== null) args.push("--append-system-prompt", tag);
+  // A prompt rival's text goes last, after the task's own prompt, as a skill or
+  // a user's standing instruction would sit.
+  const parts = (own: string | null): string => [tag, own, call.rival?.prompt ?? null].filter((part): part is string => part !== null).join("\n\n");
+  if (step.system.mode === "replace") args.push("--system-prompt", parts(step.system.text));
+  if (step.system.mode === "append") args.push("--append-system-prompt", parts(step.system.text));
+  if (step.system.mode === "default" && parts(null) !== "") args.push("--append-system-prompt", parts(null));
+  // A hook rival's hook reaches Claude Code this way: a settings file of ours
+  // named on the command line. The user's settings are neither read nor written.
+  if (call.rival?.settingsFile !== undefined) args.push("--settings", call.rival.settingsFile);
   if (step.tools === "none") args.push("--tools", "");
   else if (step.tools !== "default") args.push("--tools", step.tools.join(","));
   if (step.permissionMode !== undefined) args.push("--permission-mode", step.permissionMode);
@@ -75,8 +83,9 @@ export function claudeArgs(call: StepCall): string[] {
  * and real-bill's tool-search setting); a step's own choices then apply to
  * every path alike, so they never differ between the paths being compared.
  */
-export function claudeEnv(step: Step, pathEnv: Record<string, string>, pinReminderOff = false): Record<string, string> {
-  const extra: Record<string, string> = { ...pathEnv };
+export function claudeEnv(step: Step, pathEnv: Record<string, string>, pinReminderOff = false, workdir?: string): Record<string, string> {
+  const own = Object.fromEntries(Object.entries(step.env ?? {}).map(([key, value]) => [key, workdir === undefined ? value : value.replaceAll("{workdir}", workdir)]));
+  const extra: Record<string, string> = { ...own, ...pathEnv };
   // Claude Code 2.1.330 puts a "<total_tokens>N tokens left</total_tokens>"
   // reminder near the top of the first message when talking to Anthropic
   // directly and leaves it out behind a proxy. Which of the two a session does
@@ -167,7 +176,7 @@ export function runStep(
     const { command, args } = claudeCommand(claude, claudeArgs(call));
     const child = spawn(command, args, {
       cwd: call.workdir,
-      env: claudeEnv(call.step, pathEnv, pinReminderOff),
+      env: claudeEnv(call.step, pathEnv, pinReminderOff, call.workdir),
       stdio: ["pipe", "pipe", "pipe"],
       detached: true, // its own process group: killable with its children, and only them
     });

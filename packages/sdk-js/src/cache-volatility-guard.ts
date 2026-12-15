@@ -23,6 +23,23 @@ import { createHash } from "node:crypto";
  *   of current messages). A client-side framework that rewrites history also
  *   invalidates the provider cache every turn.
  *
+ * Two things that look like a rewritten history and are not (both measured in
+ * the sandbox on 2026-11-30, document Q&A through Claude Code 2.1.330 with its
+ * own cache marks removed: the stamp wrote 28,280 tokens on turn 2 and was
+ * then withheld on turns 3 and 4, so the write was never read):
+ *
+ * - The same message in another spelling. Claude Code sends the newest user
+ *   message as `content: [{type: "text", text}]` and, one turn later, the same
+ *   message as `content: "<the same text>"`. A string is the API's shorthand
+ *   for one text block, so messages are compared in one spelling.
+ * - Another session that opens with the same first message (a second user
+ *   asking about the same document; a retried job). It shares this
+ *   conversation's key, and its turns are not this session's turns. So a
+ *   request also counts as extending when the request it grew from, the same
+ *   messages without the newest assistant and user pair, has been seen here
+ *   before, whichever session sent it. A request of one or two messages has
+ *   no history to rewrite.
+ *
  * The two breakpoints MESH places fail independently, so they are decided
  * independently (the 2026-10-26 live coding-agent spool measured the cost of
  * treating them as one: three turns billed a 2,267-token prefix at full price
@@ -83,10 +100,24 @@ type Track = { volatile: boolean; stableStreak: number };
 
 type ConversationEntry = {
   prefixHash: string;
+  /** The most recent request's messages, hashed one by one. */
   messageHashes: string[];
+  /** Whole requests seen under this key, each as one hash of its messages. Insertion-ordered, capped. */
+  seenRequests: Set<string>;
   prefix: Track;
   history: Track;
 };
+
+/** How many whole requests are remembered per conversation key. */
+const MAX_SEEN_REQUESTS = 256;
+
+/** A message in one spelling: a plain string is the API's shorthand for one text block. */
+function canonicalMessage(message: unknown): unknown {
+  if (!isPlainObject(message) || typeof message.content !== "string") return message;
+  return { ...message, content: [{ type: "text", text: message.content }] };
+}
+
+const requestHash = (messageHashes: string[], length: number): string => digest(messageHashes.slice(0, length));
 
 /** Advance one track; returns whether its breakpoint may be placed this turn. */
 function advance(prior: Track, churned: boolean): { track: Track; ok: boolean; proving: boolean } {
@@ -118,11 +149,12 @@ export class CachePrefixVolatilityGuard {
     if (!isPlainObject(request) || !Array.isArray(request.messages) || request.messages.length === 0) {
       return { stamp: true };
     }
-    const key = digest([request.model ?? null, request.messages[0]]);
+    const key = digest([request.model ?? null, canonicalMessage(request.messages[0])]);
     const prefixHash = context.stampedPrefix !== undefined
       ? `span:${digest(context.stampedPrefix)}`
       : `raw:${digest([request.tools ?? null, request.system ?? null])}`;
-    const messageHashes = (request.messages as unknown[]).map(digest);
+    const messageHashes = (request.messages as unknown[]).map((message) => digest(canonicalMessage(message)));
+    const count = messageHashes.length;
 
     const prior = this.conversations.get(key);
     if (prior !== undefined) this.conversations.delete(key);
@@ -131,6 +163,7 @@ export class CachePrefixVolatilityGuard {
       this.conversations.set(key, {
         prefixHash,
         messageHashes,
+        seenRequests: new Set([requestHash(messageHashes, count)]),
         prefix: { volatile: false, stableStreak: 0 },
         history: { volatile: false, stableStreak: 0 },
       });
@@ -139,13 +172,28 @@ export class CachePrefixVolatilityGuard {
     }
 
     const prefixChanged = prior.prefixHash !== prefixHash;
-    const historyExtends =
-      messageHashes.length >= prior.messageHashes.length &&
+    const extendsLastRequest =
+      count >= prior.messageHashes.length &&
       prior.messageHashes.every((hash, index) => messageHashes[index] === hash);
+    // The request this one grew from: itself (a retry), or itself without the
+    // newest message, or without the newest assistant and user pair.
+    const grewFromSeenRequest = [count, count - 1, count - 2]
+      .some((length) => length >= 1 && prior.seenRequests.has(requestHash(messageHashes, length)));
+    const historyExtends = count <= 2 || extendsLastRequest || grewFromSeenRequest;
+
+    const seenRequests = prior.seenRequests;
+    const whole = requestHash(messageHashes, count);
+    seenRequests.delete(whole);
+    seenRequests.add(whole);
+    while (seenRequests.size > MAX_SEEN_REQUESTS) {
+      const oldest = seenRequests.values().next().value;
+      if (oldest === undefined) break;
+      seenRequests.delete(oldest);
+    }
 
     const prefix = advance(prior.prefix, prefixChanged);
     const history = advance(prior.history, !historyExtends);
-    this.conversations.set(key, { prefixHash, messageHashes, prefix: prefix.track, history: history.track });
+    this.conversations.set(key, { prefixHash, messageHashes, seenRequests, prefix: prefix.track, history: history.track });
 
     if (!prefix.ok) {
       return {

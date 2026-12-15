@@ -115,6 +115,54 @@ describe("CachePrefixVolatilityGuard", () => {
     }
   });
 
+  it("reads a message sent as one text block and later as a plain string as the same message", () => {
+    // What Claude Code 2.1.330 does: the newest user message goes out as a
+    // block array, and one turn later the same message is a plain string.
+    const guard = new CachePrefixVolatilityGuard();
+    const asSent = (turnIndex: number): Record<string, unknown> => {
+      const request = turn(turnIndex) as { messages: Array<Record<string, unknown>> };
+      const newest = request.messages[request.messages.length - 1]!;
+      newest.content = [{ type: "text", text: newest.content }];
+      return request;
+    };
+    for (let index = 0; index < 5; index += 1) {
+      const decision = guard.observe(asSent(index));
+      expect(decision.stamp).toBe(true);
+      expect(decision.messageBreakpoint).not.toBe(false);
+    }
+  });
+
+  it("does not take a second session that opens with the same first message for a rewritten history", () => {
+    const guard = new CachePrefixVolatilityGuard();
+    const session = (name: string, turnIndex: number): Record<string, unknown> => {
+      const request = turn(turnIndex) as { messages: Array<Record<string, unknown>> };
+      // Same first message; every later message is this session's own.
+      request.messages = request.messages.map((message, index) =>
+        index === 0 ? message : { ...message, content: `${name}: ${String(message.content)}` });
+      return request;
+    };
+    for (let index = 0; index < 4; index += 1) expect(guard.observe(session("a", index)).messageBreakpoint).not.toBe(false);
+    // A second session starts over at one message, shorter than the last request seen.
+    for (let index = 0; index < 4; index += 1) {
+      const decision = guard.observe(session("b", index));
+      expect(decision.stamp).toBe(true);
+      expect(decision.messageBreakpoint).not.toBe(false);
+    }
+    // And the first session can carry on where it stopped.
+    expect(guard.observe(session("a", 4)).messageBreakpoint).not.toBe(false);
+  });
+
+  it("still catches a rewritten history when other sessions share the first message", () => {
+    const guard = new CachePrefixVolatilityGuard();
+    for (let index = 0; index < 3; index += 1) guard.observe(turn(index));
+    const rewritten = turn(3) as { messages: Array<Record<string, unknown>> };
+    rewritten.messages[1] = { role: "assistant", content: "[summarised by the client framework]" };
+    const decision = guard.observe(rewritten);
+    expect(decision.stamp).toBe(true);
+    expect(decision.messageBreakpoint).toBe(false);
+    expect(decision.reason).toContain("rewritten");
+  });
+
   it("evicts the least recently seen conversation at the cap", () => {
     const guard = new CachePrefixVolatilityGuard(2);
     guard.observe(turn(0, "09:00:00Z"));

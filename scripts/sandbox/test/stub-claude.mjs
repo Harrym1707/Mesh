@@ -35,7 +35,7 @@ if (argv.includes("--version")) {
 
 const VALUE_OPTIONS = new Set([
   "--model", "--output-format", "--setting-sources", "--max-turns", "--system-prompt", "--append-system-prompt",
-  "--tools", "--permission-mode", "--mcp-config", "--resume",
+  "--tools", "--permission-mode", "--mcp-config", "--resume", "--settings",
 ]);
 const options = {};
 const flags = [];
@@ -65,6 +65,7 @@ process.stdin.on("end", () => {
       ENABLE_TOOL_SEARCH: process.env.ENABLE_TOOL_SEARCH ?? null,
       MAX_THINKING_TOKENS: process.env.MAX_THINKING_TOKENS ?? null,
       CLAUDE_CODE_TOTAL_TOKENS_REMINDER: process.env.CLAUDE_CODE_TOTAL_TOKENS_REMINDER ?? null,
+      PATH: process.env.PATH ?? null,
     },
     envKeys: Object.keys(process.env).sort(),
   })}\n`);

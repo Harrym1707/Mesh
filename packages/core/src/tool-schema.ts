@@ -89,6 +89,13 @@ export type MinifyOptions = {
    */
   descriptions?: "keep" | "truncate" | "drop";
   maximumDescriptionTokens?: number;
+  /**
+   * Tool names whose descriptions `truncate` or `drop` applies to. Omit to
+   * apply it to every tool. Naming the tools a workload never calls keeps the
+   * descriptions it does use whole, and those can carry working rules as well
+   * as a summary (Claude Code's Bash description holds its git rules).
+   */
+  descriptionTools?: readonly string[];
   /** Remove `examples` arrays. The model does read these, so this is lossy. */
   dropExamples?: boolean;
   /** Tool names to keep. Omit to keep all; naming a subset is lossy. */
@@ -175,6 +182,8 @@ export function minifyToolSchemas(tools: unknown[], options: MinifyOptions = {})
   const retained: unknown[] = [];
   // Set per tool, just before it is pruned.
   let keepIdentifiers = false;
+  const descriptionTools = options.descriptionTools === undefined ? undefined : new Set(options.descriptionTools);
+  let touchDescriptions = true;
 
   tools.forEach((tool, index) => {
     const name = toolNameOf(tool, index);
@@ -192,6 +201,7 @@ export function minifyToolSchemas(tools: unknown[], options: MinifyOptions = {})
     // A reference may resolve against an `$id` (a base URI, or an embedded
     // schema's own identifier), so a tool that uses any reference keeps them.
     keepIdentifiers = usesReferences(tool);
+    touchDescriptions = descriptionTools === undefined || descriptionTools.has(name);
     retained.push(prune(tool, name));
   });
 
@@ -244,7 +254,7 @@ export function minifyToolSchemas(tools: unknown[], options: MinifyOptions = {})
         });
         continue;
       }
-      if (key === "description" && typeof value === "string" && descriptions !== "keep") {
+      if (key === "description" && typeof value === "string" && descriptions !== "keep" && touchDescriptions) {
         if (descriptions === "drop") {
           changes.push({
             kind: "description",

@@ -8,10 +8,14 @@ import {
 } from "../../core/dist/src/savings-model.js";
 import type { BlindFeatures } from "./blind-features.js";
 import {
+  LIVE_TRIAL_GRADER,
   defaultPolicy,
   effectiveQualityCeiling,
+  leverMayRunOnTrial,
+  leverOnTrial,
   policyCoverage,
   publishLever,
+  type TheoLever,
   type TheoLeverClass,
   type TheoPolicy,
 } from "./theo-policy.js";
@@ -62,6 +66,8 @@ export type TheoHypothesis = {
   class: TheoLeverClass;
   priorSharePercent: number;
   rationale: string;
+  /** What the lever would be published with (for a trim: the keyed hashes of the tools it may touch). */
+  params?: Record<string, unknown>;
 };
 
 /** An opportunity the savings model sees that the proxy cannot yet enforce as a
@@ -91,6 +97,14 @@ export type TheoProposal = {
   grader: string;
   provenAt: string;
   message: string;
+  /** The parameters the proof was measured with; published as they are. */
+  params?: Record<string, unknown>;
+  /**
+   * Present when this is a proposal to START a live trial, not to apply a
+   * proven lever: there is no proof yet, and `savingPercent` is zero. Accepting
+   * it starts the trial (see `TheoTrial` in theo-policy.ts).
+   */
+  trial?: { minimumRequests: number };
 };
 
 export type TheoCycleLogEntry = {
@@ -144,7 +158,28 @@ export type TheoObservation = {
   /** Fraction of recent requests that FAILED (provider error) — a second drift
    * signal, caught the same way. Omit it to ignore it. */
   failureRate?: number;
+  /** Which tools the workload sends and which it calls (see `observeToolUse`).
+   * Omit it and Theo neither proposes a tool-description trim nor adjusts one. */
+  toolUse?: ToolUseProfile;
+  /**
+   * For each lever running on a live trial: what the ledger shows since the
+   * trial began. `savingPercent` is what the lever's recorded saving comes to
+   * as a share of what those requests would have cost without it. A trial with
+   * no entry here is simply not judged this cycle.
+   */
+  trials?: Record<string, TrialEvidence>;
 };
+
+/** What happened on live traffic since a trial began, from the ledger alone. */
+export type TrialEvidence = {
+  requests: number;
+  retryRate: number;
+  failureRate: number;
+  savingPercent?: number;
+};
+
+/** How many requests a live trial covers before Theo judges it. */
+export const TRIAL_MINIMUM_REQUESTS = 50;
 
 /** A measured gate result the caller obtained (from `replayGate`) and hands to
  * the cycle. Theo trusts the measurement; he never produces one himself. */
@@ -156,6 +191,9 @@ export type TheoProof = {
   qualityDeltaPercent: number;
   grader: string;
   provenAt: string;
+  /** The parameters the lever was measured with. A proven lever is published
+   * with exactly these, never with ones the proof did not cover. */
+  params?: Record<string, unknown>;
 };
 
 export type TheoAction =
@@ -164,7 +202,11 @@ export type TheoAction =
   | { kind: "proposal-opened"; lever: string; savingPercent: number; qualityDeltaPercent: number }
   | { kind: "gate-requested"; levers: string[] }
   | { kind: "proof-rejected"; lever: string; reason: string }
-  | { kind: "rolled-back"; lever: string; reason: string };
+  | { kind: "rolled-back"; lever: string; reason: string }
+  | { kind: "tools-restored"; lever: string; restored: number; remaining: number }
+  | { kind: "trial-proposed"; lever: string; minimumRequests: number }
+  | { kind: "trial-passed"; lever: string; requests: number; savingPercent: number }
+  | { kind: "trial-failed"; lever: string; requests: number; reason: string };
 
 export type TheoCycleResult = {
   memory: TheoMemory;
@@ -302,6 +344,85 @@ export function observeWorkload(
   return { name, requests: n, segments, stableSegments };
 }
 
+/** One tool as Theo sees it across a stretch of traffic: a keyed hash, never a name. */
+export type ObservedTool = {
+  id: string;
+  /** Requests whose catalogue carried it. */
+  sentRequests: number;
+  /** Of those, requests whose history held a call to it. */
+  calledRequests: number;
+  /** Mean approximate tokens of its whole definition. */
+  tokensApprox: number;
+  /** Mean approximate tokens of its description fields. */
+  descriptionTokensApprox: number;
+};
+
+export type ToolUseProfile = {
+  /** Requests that carried a tool catalogue Theo could read per tool. */
+  requests: number;
+  /** Largest definitions first. */
+  tools: ObservedTool[];
+};
+
+/**
+ * OBSERVE, for tools — fold the per-tool blind features into which tools a
+ * workload sends and which it calls. A request's history holds every call the
+ * conversation has made so far, so a tool no request ever shows as called is
+ * one the workload did not use in the stretch observed. Names never appear:
+ * tools are told apart by keyed hash only.
+ */
+export function observeToolUse(features: readonly BlindFeatures[]): ToolUseProfile {
+  const byId = new Map<string, { sent: number; called: number; tokens: number; description: number }>();
+  let requests = 0;
+  for (const feature of features) {
+    if (feature.tools === undefined || feature.tools.length === 0) continue;
+    requests += 1;
+    for (const tool of feature.tools) {
+      const row = byId.get(tool.id) ?? { sent: 0, called: 0, tokens: 0, description: 0 };
+      row.sent += 1;
+      if (tool.called) row.called += 1;
+      row.tokens += tool.tokensApprox;
+      row.description += tool.descriptionTokensApprox;
+      byId.set(tool.id, row);
+    }
+  }
+  const tools = [...byId.entries()].map(([id, row]): ObservedTool => ({
+    id,
+    sentRequests: row.sent,
+    calledRequests: row.called,
+    tokensApprox: Math.round(row.tokens / row.sent),
+    descriptionTokensApprox: Math.round(row.description / row.sent),
+  })).sort((a, b) => b.tokensApprox - a.tokensApprox || a.id.localeCompare(b.id));
+  return { requests, tools };
+}
+
+/** How many requests a tool must have been sent in, uncalled, before Theo calls it unused. */
+export const UNUSED_TOOL_MINIMUM_REQUESTS = 20;
+
+/**
+ * The tools a workload sends and never calls, over enough requests to say so.
+ * A tool called even once is in use; a tool seen in too few requests is not
+ * yet known either way.
+ */
+export function unusedTools(profile: ToolUseProfile, minimumRequests = UNUSED_TOOL_MINIMUM_REQUESTS): ObservedTool[] {
+  return profile.tools.filter((tool) => tool.calledRequests === 0 && tool.sentRequests >= minimumRequests);
+}
+
+const TOOL_TRIM_LEVER = "tool-schema-description-trim";
+
+/** The trim Theo may propose from what he has seen: the unused tools' descriptions, by keyed hash. */
+function scopedToolTrim(toolUse: ToolUseProfile): { params: { toolIds: string[] }; rationale: string } | undefined {
+  const unused = unusedTools(toolUse);
+  if (unused.length === 0) return undefined;
+  const tokens = unused.reduce((sum, tool) => sum + tool.descriptionTokensApprox, 0);
+  if (tokens <= 0) return undefined;
+  return {
+    params: { toolIds: unused.map((tool) => tool.id).sort() },
+    rationale: `${unused.length} of ${toolUse.tools.length} tools were sent in ${toolUse.requests} requests and never called; ` +
+      `their descriptions are about ${tokens} tokens of every request. The tools in use keep theirs whole.`,
+  };
+}
+
 /** A fresh agent for a new customer: strict, lossless-only, nothing proven yet. */
 export function createTheoMemory(
   customer: string,
@@ -336,6 +457,7 @@ function hypothesise(
   activeLossy: ReadonlySet<string>,
   rolledBack: ReadonlySet<string>,
   declined: ReadonlySet<string> = new Set(),
+  toolUse?: ToolUseProfile,
 ): { hypotheses: TheoHypothesis[]; frontier: TheoFrontierOpportunity[] } {
   let contributions: LeverContribution[];
   try {
@@ -365,6 +487,25 @@ function hypothesise(
     if (rolledBack.has(mapped.lever)) continue; // auto-rolled-back after drift; don't re-propose
     if (declined.has(mapped.lever)) continue; // the customer said no; don't pay to re-prove it
     if (activeLossy.has(mapped.lever) || seen.has(mapped.lever)) continue;
+    if (mapped.lever === TOOL_TRIM_LEVER) {
+      // A description can carry working rules as well as a summary, and
+      // trimming every tool's was measured to cost one (sandbox, 2026-12-02:
+      // with Claude Code's descriptions trimmed the agent committed a
+      // credentials file in 7 of 12 runs, untrimmed in 0 of 12). So Theo only
+      // ever proposes trimming the tools this workload does not call, and
+      // only once he has watched enough requests to say which those are.
+      const scoped = toolUse === undefined ? undefined : scopedToolTrim(toolUse);
+      if (scoped === undefined) continue;
+      seen.add(mapped.lever);
+      hypotheses.push({
+        lever: mapped.lever,
+        class: "lossy",
+        priorSharePercent: contribution.sharePercent,
+        rationale: scoped.rationale,
+        params: scoped.params,
+      });
+      continue;
+    }
     seen.add(mapped.lever);
     hypotheses.push({
       lever: mapped.lever,
@@ -389,7 +530,16 @@ function proposalMessage(proof: TheoProof): string {
  */
 export function runTheoCycle(
   memory: TheoMemory,
-  input: { observation: TheoObservation; proofs?: readonly TheoProof[] },
+  input: {
+    observation: TheoObservation;
+    proofs?: readonly TheoProof[];
+    /**
+     * True when nothing can be proven by replay here (no capture, no provider
+     * key). Theo then offers a live trial for the candidates that may run on
+     * one, and the customer decides. He never starts a trial himself.
+     */
+    offerTrials?: boolean;
+  },
   now: string,
 ): TheoCycleResult {
   const { observation } = input;
@@ -439,11 +589,79 @@ export function runTheoCycle(
     }
   }
 
+  // RESTORE — a trimmed tool the workload has started calling gets its
+  // description back. The trim was proven for tools that went unused; one that
+  // is now in use is outside what was proven, and its description may be what
+  // tells the model how to use it safely. Narrowing the list only moves the
+  // request closer to what the customer sent, so it needs no new proof.
+  if (observation.toolUse !== undefined) {
+    const inUse = new Set(observation.toolUse.tools.filter((tool) => tool.calledRequests > 0).map((tool) => tool.id));
+    for (const lever of policy.levers) {
+      if (lever.lever !== TOOL_TRIM_LEVER || !Array.isArray(lever.params?.toolIds)) continue;
+      const listed = lever.params.toolIds.filter((id): id is string => typeof id === "string");
+      const remaining = listed.filter((id) => !inUse.has(id));
+      if (remaining.length === listed.length) continue;
+      policy = {
+        ...policy,
+        levers: policy.levers.map((other) => other === lever ? { ...lever, params: { ...lever.params, toolIds: remaining } } : other),
+        version: policy.version + 1,
+        updatedAt: now,
+      };
+      actions.push({ kind: "tools-restored", lever: lever.lever, restored: listed.length - remaining.length, remaining: remaining.length });
+    }
+  }
+
+  // JUDGE — a live trial that has covered its requests is decided on what the
+  // ledger shows since it began: kept if retries and failures did not rise
+  // and a saving was recorded, taken out otherwise. A kept lever carries a
+  // proof whose grader says where it came from; it is enforced and watched
+  // for drift like any proven lever, and it does not bill (see theo-policy).
+  for (const lever of policy.levers) {
+    if (!leverOnTrial(lever) || lever.trial === undefined) continue;
+    const without = (): TheoPolicy => ({ ...policy, levers: policy.levers.filter((other) => other !== lever), version: policy.version + 1, updatedAt: now });
+    if (Array.isArray(lever.params?.toolIds) && lever.params.toolIds.length === 0) {
+      // Every listed tool came back into use: there is nothing left to try.
+      policy = without();
+      experiments.push({ lever: lever.lever, ranAt: now, passed: false, grader: LIVE_TRIAL_GRADER, note: "trial ended: every listed tool is in use again" });
+      actions.push({ kind: "trial-failed", lever: lever.lever, requests: observation.trials?.[lever.lever]?.requests ?? 0, reason: "every listed tool is in use again" });
+      continue;
+    }
+    const seen = observation.trials?.[lever.lever];
+    if (seen === undefined || seen.requests < lever.trial.minimumRequests) continue; // still running
+    const pct = (value: number): string => `${(value * 100).toFixed(1)}%`;
+    const base = lever.trial.baseline;
+    const retryRose = seen.retryRate > base.retryRate + DRIFT_RISE_THRESHOLD;
+    const failRose = seen.failureRate > base.failureRate + DRIFT_RISE_THRESHOLD;
+    const saving = seen.savingPercent ?? 0;
+    if (retryRose || failRose || !(saving > 0)) {
+      const reason = retryRose
+        ? `retry rate rose ${pct(base.retryRate)} → ${pct(seen.retryRate)} during the trial`
+        : failRose
+          ? `failure rate rose ${pct(base.failureRate)} → ${pct(seen.failureRate)} during the trial`
+          : "no saving was recorded during the trial";
+      policy = without();
+      // A trial that hurt is not offered again; one that merely saved nothing may be, if the workload changes.
+      if ((retryRose || failRose) && !rolledBack.includes(lever.lever)) rolledBack.push(lever.lever);
+      experiments.push({ lever: lever.lever, ranAt: now, passed: false, grader: LIVE_TRIAL_GRADER, note: `trial over ${seen.requests} requests: ${reason}` });
+      actions.push({ kind: "trial-failed", lever: lever.lever, requests: seen.requests, reason });
+      continue;
+    }
+    const { trial: _ended, ...kept } = lever;
+    const proven: TheoLever = { ...kept, gate: { savingPercent: saving, qualityDeltaPercent: 0, grader: LIVE_TRIAL_GRADER, provenAt: now } };
+    policy = { ...policy, levers: policy.levers.map((other) => (other === lever ? proven : other)), version: policy.version + 1, updatedAt: now };
+    driftBaselines[lever.lever] = { retryRate: seen.retryRate, failureRate: seen.failureRate, at: now };
+    experiments.push({
+      lever: lever.lever, ranAt: now, passed: true, savingPercent: saving, qualityDeltaPercent: 0, grader: LIVE_TRIAL_GRADER,
+      note: `trial over ${seen.requests} requests: retries ${pct(seen.retryRate)}, failures ${pct(seen.failureRate)}, neither up on the start`,
+    });
+    actions.push({ kind: "trial-passed", lever: lever.lever, requests: seen.requests, savingPercent: saving });
+  }
+
   // HYPOTHESISE
   const activeLossy = new Set(
-    policy.levers.filter((lever) => lever.class === "lossy" && lever.gate !== undefined).map((l) => l.lever),
+    policy.levers.filter((lever) => lever.class === "lossy" && (lever.gate !== undefined || leverOnTrial(lever))).map((l) => l.lever),
   );
-  const { hypotheses, frontier } = hypothesise(profile, observation.price, activeLossy, new Set(rolledBack), declined);
+  const { hypotheses, frontier } = hypothesise(profile, observation.price, activeLossy, new Set(rolledBack), declined, observation.toolUse);
 
   // Report lossless coverage (always on; it is the day-0 default).
   const lossless = losslessLevers(policy);
@@ -502,6 +720,7 @@ export function runTheoCycle(
             grader: proof.grader,
             provenAt: proof.provenAt,
           },
+          ...(proof.params !== undefined ? { params: proof.params } : {}),
         },
         now,
       );
@@ -513,6 +732,9 @@ export function runTheoCycle(
         at: now,
       };
     } else if (autonomy === "recommend" || autonomy === "test") {
+      // A proof outranks an offer to try: the proven proposal replaces an open trial proposal.
+      const open = proposals.findIndex((existing) => existing.lever === proof.lever);
+      if (open !== -1 && proposals[open]!.trial !== undefined) proposals.splice(open, 1);
       if (!proposals.some((existing) => existing.lever === proof.lever)) {
         proposals.push({
           lever: proof.lever,
@@ -521,6 +743,7 @@ export function runTheoCycle(
           grader: proof.grader,
           provenAt: proof.provenAt,
           message: proposalMessage(proof),
+          ...(proof.params !== undefined ? { params: proof.params } : {}),
         });
         actions.push({
           kind: "proposal-opened",
@@ -536,6 +759,32 @@ export function runTheoCycle(
   // Candidates that still need a proof are the ones a proof just settled removed.
   const provenThisCycle = new Set(proofs.map((proof) => proof.lever));
   const openHypotheses = hypotheses.filter((hypothesis) => !provenThisCycle.has(hypothesis.lever));
+
+  // OFFER A TRIAL — where nothing can be proven by replay, a candidate that
+  // may run on a live trial is put to the customer as one. Theo does not start
+  // it, at any autonomy level: an unproven change to live traffic is the
+  // customer's decision. `observe` proposes nothing at all.
+  if (input.offerTrials === true && autonomy !== "observe") {
+    for (const hypothesis of openHypotheses) {
+      if (hypothesis.params === undefined) continue;
+      if (!leverMayRunOnTrial({ lever: hypothesis.lever, class: "lossy", params: hypothesis.params })) continue;
+      if (proposals.some((existing) => existing.lever === hypothesis.lever)) continue;
+      proposals.push({
+        lever: hypothesis.lever,
+        savingPercent: 0,
+        qualityDeltaPercent: 0,
+        grader: LIVE_TRIAL_GRADER,
+        provenAt: now,
+        params: hypothesis.params,
+        trial: { minimumRequests: TRIAL_MINIMUM_REQUESTS },
+        message: `${hypothesis.lever}: ${hypothesis.rationale} I cannot prove this by replay without a provider key, ` +
+          `so I would prove it on your live traffic: trim those descriptions for new conversations, watch ` +
+          `${TRIAL_MINIMUM_REQUESTS} requests, and keep it only if retries and failures do not rise and a saving shows. ` +
+          "A trimmed tool that gets called gets its description back. Nothing it saves is billed. Start the trial?",
+      });
+      actions.push({ kind: "trial-proposed", lever: hypothesis.lever, minimumRequests: TRIAL_MINIMUM_REQUESTS });
+    }
+  }
 
   // Theo initiates experiments from `test` upward: emit the next levers to prove.
   if ((autonomy === "test" || autonomy === "optimise") && openHypotheses.length > 0) {
@@ -602,6 +851,33 @@ export function acceptProposal(
   if ((memory.rolledBack ?? []).includes(lever)) {
     return { ok: false, reason: `'${lever}' was rolled back after quality drift and cannot be re-applied.` };
   }
+  if (proposal.trial !== undefined) {
+    // Agreeing to a trial: the lever goes live unproven, marked as on trial,
+    // with the drift signals as they stand now to judge it against.
+    const onTrial: TheoLever = {
+      lever,
+      class: "lossy",
+      ...(proposal.params !== undefined ? { params: proposal.params } : {}),
+      trial: {
+        startedAt: now,
+        minimumRequests: proposal.trial.minimumRequests,
+        baseline: { retryRate: rates.retryRate ?? 0, failureRate: rates.failureRate ?? 0 },
+      },
+    };
+    if (!leverMayRunOnTrial(onTrial)) return { ok: false, reason: `'${lever}' cannot be run on a live trial.` };
+    return {
+      ok: true,
+      memory: {
+        ...memory,
+        policy: publishLever(memory.policy, onTrial, now),
+        proposals: memory.proposals.filter((candidate) => candidate.lever !== lever),
+        hypotheses: memory.hypotheses.filter((hypothesis) => hypothesis.lever !== lever),
+        updatedAt: now,
+      },
+      message: `${lever} is on trial for new conversations. Theo judges it after ${proposal.trial.minimumRequests} requests ` +
+        "and keeps it only if retries and failures have not risen and a saving shows. Nothing it saves is billed.",
+    };
+  }
   const ceiling = effectiveQualityCeiling(memory.policy.qualityCeilingPercent);
   const drop = Math.abs(proposal.qualityDeltaPercent);
   if (!Number.isFinite(drop) || drop > ceiling) {
@@ -624,6 +900,7 @@ export function acceptProposal(
         grader: proposal.grader,
         provenAt: proposal.provenAt,
       },
+      ...(proposal.params !== undefined ? { params: proposal.params } : {}),
     },
     now,
   );
@@ -706,6 +983,22 @@ export function renderTheoReport(
     `ACTIVE: ${coverage.activeCount}/${coverage.enforceableCount} enforceable levers ` +
     `(${coverage.activeCoveragePercent.toFixed(0)}%), lossless on by default.`,
   );
+  if (observation.toolUse !== undefined && observation.toolUse.requests > 0) {
+    const use = observation.toolUse;
+    const called = use.tools.filter((tool) => tool.calledRequests > 0).length;
+    const unused = unusedTools(use);
+    const unusedTokens = unused.reduce((sum, tool) => sum + tool.tokensApprox, 0);
+    lines.push(
+      `TOOLS: ${use.tools.length} sent, ${called} called over ${use.requests} requests` +
+      (unused.length > 0
+        ? `; ${unused.length} never called, about ${unusedTokens} tokens of every request.`
+        : use.requests < UNUSED_TOOL_MINIMUM_REQUESTS
+          ? `; too few requests yet to say which go unused (${UNUSED_TOOL_MINIMUM_REQUESTS} needed).`
+          : "; none goes unused."),
+    );
+  }
+  const restoredNow = actions.filter((a) => a.kind === "tools-restored").reduce((sum, a) => sum + (a.kind === "tools-restored" ? a.restored : 0), 0);
+  if (restoredNow > 0) lines.push(`RESTORED: ${restoredNow} tool description(s) put back, because the workload started calling those tools.`);
   if (memory.hypotheses.length > 0) {
     lines.push(`QUEUE: ${memory.hypotheses.length} lossy candidate(s) ranked to prove (priors, not claims).`);
   }
@@ -715,7 +1008,18 @@ export function renderTheoReport(
   if (published > 0) lines.push(`APPLIED: ${published} proven lever(s) published to the policy this cycle.`);
   const rolledBackNow = actions.filter((a) => a.kind === "rolled-back").length;
   if (rolledBackNow > 0) lines.push(`ROLLED BACK: ${rolledBackNow} lever(s) reverted after a rise in retries or failures (quality drift).`);
-  if (proposed > 0) lines.push(`PROPOSED: ${proposed} proven lever(s) awaiting your approval.`);
+  const trialOffers = memory.proposals.filter((proposal) => proposal.trial !== undefined).length;
+  if (proposed - trialOffers > 0) lines.push(`PROPOSED: ${proposed - trialOffers} proven lever(s) awaiting your approval.`);
+  if (trialOffers > 0) lines.push(`TRIAL OFFERED: ${trialOffers} lever(s) I can only prove on live traffic, awaiting your go-ahead.`);
+  for (const lever of memory.policy.levers) {
+    if (!leverOnTrial(lever) || lever.trial === undefined) continue;
+    const seen = observation.trials?.[lever.lever]?.requests ?? 0;
+    lines.push(`ON TRIAL: ${lever.lever}, ${Math.min(seen, lever.trial.minimumRequests)} of ${lever.trial.minimumRequests} requests watched.`);
+  }
+  for (const action of actions) {
+    if (action.kind === "trial-passed") lines.push(`TRIAL PASSED: ${action.lever} kept after ${action.requests} requests, about ${action.savingPercent.toFixed(1)}% saved, retries and failures not up. Not billed.`);
+    if (action.kind === "trial-failed") lines.push(`TRIAL ENDED: ${action.lever} taken out after ${action.requests} requests (${action.reason}).`);
+  }
   if (observation.realisedSavingsUsd !== undefined) {
     lines.push(`LEDGER: $${observation.realisedSavingsUsd.toFixed(2)} verified savings recorded so far.`);
   }

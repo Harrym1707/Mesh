@@ -65,6 +65,38 @@ describe("reduceRequest", () => {
     expect(trim.lossless).toBe(false);
   });
 
+  it("trims only the named tools when the trim says which, and nothing when none of them is sent", () => {
+    const names = ["lookup_0", "lookup_1"]; // the catalogue's two tools, in the OpenAI function shape
+    const everything = reduceRequest(request(), { toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 8 } });
+    const one = reduceRequest(request(), { toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 8, onlyTools: [names[0]!] } });
+    const saved = (summary: MeshReductionSummary): number =>
+      summary.changes.find((change) => change.lever === "tool-schema-description-trim")?.estimatedTokensSaved ?? 0;
+    expect(saved(one.summary)).toBeGreaterThan(0);
+    expect(saved(one.summary)).toBeLessThan(saved(everything.summary));
+    const none = reduceRequest(request(), { toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 8, onlyTools: ["not-sent"] } });
+    expect(none.summary.changes.some((change) => change.lever === "tool-schema-description-trim")).toBe(false);
+  });
+
+  it("finds tools named by keyed hash, and touches none when it has no way to resolve them", () => {
+    const idOf = (name: string): string => `id-of-${name}`;
+    const trimmed = (config: MeshTokenReductionConfig): number =>
+      reduceRequest(request(), config).summary.changes.find((change) => change.lever === "tool-schema-description-trim")?.estimatedTokensSaved ?? 0;
+    const one = trimmed({ toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 8, onlyToolIds: ["id-of-lookup_1"] }, toolIdOf: idOf });
+    const both = trimmed({ toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 8, onlyToolIds: ["id-of-lookup_0", "id-of-lookup_1"] }, toolIdOf: idOf });
+    expect(one).toBeGreaterThan(0);
+    expect(both).toBeGreaterThan(one);
+    // No resolver, an unknown id, or an empty list: nothing is trimmed. It never widens to every tool.
+    expect(trimmed({ toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 8, onlyToolIds: ["id-of-lookup_1"] } })).toBe(0);
+    expect(trimmed({ toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 8, onlyToolIds: ["id-of-absent"] }, toolIdOf: idOf })).toBe(0);
+    expect(trimmed({ toolSchemas: { descriptions: "truncate", maximumDescriptionTokens: 8, onlyToolIds: [] }, toolIdOf: idOf })).toBe(0);
+
+    const dropped = reduceRequest(request(), { dropToolIds: ["id-of-lookup_0"], toolIdOf: idOf });
+    expect((dropped.request as { tools: unknown[] }).tools).toHaveLength(1);
+    expect(JSON.stringify(dropped.request)).not.toContain("lookup_0");
+    expect(dropped.summary.changes.some((change) => change.lever === "unused-tool-removal")).toBe(true);
+    expect((reduceRequest(request(), { dropToolIds: ["id-of-lookup_0"] }).request as { tools: unknown[] }).tools).toHaveLength(2);
+  });
+
   it("removes an exactly duplicated context block", () => {
     const withDuplicate = request({
       input: [{ role: "user", content: `${BLOCK}\n\n${BLOCK}\n\nWhy was my refund delayed?` }],

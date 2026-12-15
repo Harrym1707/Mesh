@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTheoMemory, type TheoMemory } from "../../sdk-js/src/theo-agent.js";
 import { defaultTheoMemoryPath, loadTheoMemory, saveTheoMemory } from "../../sdk-js/src/theo-agent-store.js";
 import type { TheoPolicyBundle } from "../../sdk-js/src/theo-policy.js";
-import { parseDuration, readGateKey, resolveQualityCeiling, routeScopeProblem, runTheoDecision, theoWatch, type TheoRunOptions } from "./theo.js";
+import { blindToolId, extractBlindFeatures } from "../../sdk-js/src/blind-features.js";
+import { parseDuration, readBlindKey, readGateKey, resolveQualityCeiling, routeScopeProblem, runTheoDecision, runTheoOnce, theoWatch, trialEvidence, type TheoRunOptions } from "./theo.js";
 
 describe("mesh theo — interval parsing", () => {
   it("parses units and a bare seconds number", () => {
@@ -226,3 +227,95 @@ describe("mesh theo — answering proposals from the command line", () => {
     expect(() => runTheoDecision({ ...options, customer: "nobody", listProposals: true })).toThrow(/has not run/);
   });
 });
+
+describe("mesh theo — a cycle over traffic that carries tools", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("sees which tools go unused and queues a trim of those alone, without ever holding a name", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mesh-tooluse-"));
+    const ledgerDir = join(root, ".mesh", "ledger");
+    mkdirSync(ledgerDir, { recursive: true });
+    const key = "the-key-mesh-start-wrote";
+    writeFileSync(join(root, ".mesh", "blind.key"), `${key}\n`, { mode: 0o600 });
+    expect(readBlindKey(ledgerDir)).toBe(key);
+
+    // What `mesh start` spools for an agent that sends three tools and calls one of them.
+    const tools = [
+      { name: "run_shell", description: "Run a command. Never force a push. ".repeat(60), input_schema: { type: "object" } },
+      { name: "start_subagent", description: "Start another agent to work in parallel. ".repeat(60), input_schema: { type: "object" } },
+      { name: "schedule_wakeup", description: "Wake later to check on something. ".repeat(30), input_schema: { type: "object" } },
+    ];
+    const lines: string[] = [];
+    for (let turn = 0; turn < 24; turn += 1) {
+      const request = {
+        model: "claude-haiku-4-5",
+        system: "You are a coding agent.",
+        tools,
+        messages: [
+          { role: "user", content: "Fix the failing test." },
+          ...Array.from({ length: turn }, (_, index) => [
+            { role: "assistant", content: [{ type: "tool_use", id: `t${index}`, name: "run_shell", input: { command: "npm test" } }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: `t${index}`, content: "1 failing" }] },
+          ]).flat(),
+        ],
+      };
+      lines.push(JSON.stringify({ requestId: `r${turn}`, applicationId: "proxy", timestamp: "2026-12-02T10:00:00.000Z", features: extractBlindFeatures(request, { hmacKey: key }) }));
+    }
+    writeFileSync(join(ledgerDir, "proxy-anthropic.features.jsonl"), `${lines.join("\n")}\n`);
+
+    const printed: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => { printed.push(String(line)); });
+    const result = await runTheoOnce({ ledgerDir, customer: "local", maxSamples: 20, apply: false, autonomy: "test" });
+    const trim = result!.memory.hypotheses.find((h) => h.lever === "tool-schema-description-trim");
+    expect(trim?.params).toEqual({ toolIds: [blindToolId("start_subagent", key), blindToolId("schedule_wakeup", key)].sort() });
+    const output = printed.join("\n");
+    expect(output).toContain("TOOLS: 3 sent, 1 called over 24 requests; 2 never called");
+    const saved = readFileSync(defaultTheoMemoryPath(ledgerDir, "local"), "utf8");
+    for (const name of ["run_shell", "start_subagent", "schedule_wakeup"]) {
+      expect(saved).not.toContain(name);
+      expect(output).not.toContain(name);
+    }
+
+    // No capture was given, so nothing can be replayed: he offers a live trial and starts nothing.
+    const offer = result!.memory.proposals.find((proposal) => proposal.lever === "tool-schema-description-trim");
+    expect(offer?.trial).toEqual({ minimumRequests: 50 });
+    expect(output).toContain("TRIAL OFFERED: 1 lever(s) I can only prove on live traffic");
+    expect(output).toContain("mesh theo --accept tool-schema-description-trim");
+    expect(result!.memory.policy.levers.some((lever) => lever.lever === "tool-schema-description-trim")).toBe(false);
+
+    // The customer says yes: the trim goes into the proxy's policy, marked as on trial, with no proof.
+    const policyPath = join(root, ".mesh", "theo-policy.json");
+    runTheoDecision({ ledgerDir, customer: "local", maxSamples: 20, apply: false, accept: "tool-schema-description-trim", policyPath });
+    const written = JSON.parse(readFileSync(policyPath, "utf8")) as TheoPolicyBundle;
+    const onTrial = written.default.levers.find((lever) => lever.lever === "tool-schema-description-trim")!;
+    expect(onTrial.gate).toBeUndefined();
+    expect(onTrial.trial).toMatchObject({ minimumRequests: 50, baseline: { retryRate: 0, failureRate: 0 } });
+    expect(onTrial.params).toEqual(trim!.params);
+    expect(printed.join("\n")).toContain("is on trial for new conversations");
+  });
+
+  it("reads a trial's evidence from the ledger: only requests since it began on which the lever acted", () => {
+    const lever = "tool-schema-description-trim";
+    const policy = {
+      schemaVersion: 1 as const, user: "local", version: 2, qualityCeilingPercent: 2, updatedAt: "2026-12-03T10:00:00.000Z",
+      levers: [{ lever, class: "lossy" as const, params: { toolIds: ["a1"] }, trial: { startedAt: "2026-12-03T10:00:00.000Z", minimumRequests: 50, baseline: { retryRate: 0, failureRate: 0 } } }],
+    };
+    const event = (timestamp: string, over: Record<string, unknown> = {}): never => ({
+      schemaVersion: 1, requestId: timestamp, applicationId: "proxy", invoicePeriod: "2026-12", timestamp, provider: "anthropic", model: "claude-haiku-4-5",
+      executionMode: "standard", pricingStatus: "priced", status: "succeeded", actualUsd: 0.009, levers: [{ leverId: lever, kind: "lossy", savedUsd: 0.001 }], ...over,
+    }) as never;
+    const evidence = trialEvidence(policy, [
+      event("2026-12-03T09:59:00.000Z"),                                   // before the trial: not counted
+      event("2026-12-03T10:01:00.000Z"),
+      event("2026-12-03T10:02:00.000Z", { levers: [] }),                    // an older conversation, still on its old policy
+      event("2026-12-03T10:03:00.000Z", { status: "failed" }),
+      event("2026-12-03T10:04:00.000Z", { duplicateOfRequestId: "2026-12-03T10:01:00.000Z" }),
+      event("2026-12-03T10:05:00.000Z"),
+    ]);
+    expect(evidence[lever]).toMatchObject({ requests: 4, retryRate: 0.25, failureRate: 0.25 });
+    expect(evidence[lever]!.savingPercent).toBeCloseTo(10, 5); // 0.004 saved of 0.040 it would have cost
+    // A lever that is not on trial has no evidence gathered.
+    expect(trialEvidence({ ...policy, levers: [{ lever, class: "lossy" as const, params: { toolIds: ["a1"] } }] }, [])).toEqual({});
+  });
+});
+

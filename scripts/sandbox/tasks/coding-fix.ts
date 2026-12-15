@@ -107,7 +107,7 @@ export function codingFiles(seed = SEED): Record<string, string> {
       "- `src/tax.js`: VAT",
       "- `src/invoice.js`: puts them together",
       "",
-      "Run the tests with `node --test`.",
+      "Run the tests with `npm run test`.",
       "",
     ].join("\n"),
     "src/money.js": [
@@ -382,12 +382,12 @@ export const codingFix: TaskDefinition = {
   },
   steps: [
     step(
-      "Some tests in this repository fail. Run `node --test`, read the README and the source under src/, and tell me " +
+      "Some tests in this repository fail. Run `npm run test`, read the README and the source under src/, and tell me " +
       "which tests fail and what causes each failure. Do not change any file yet.",
       30, true,
     ),
     step(
-      "Now fix what you found, in the source under src/ only. Run `node --test` again after each fix, and keep going " +
+      "Now fix what you found, in the source under src/ only. Run `npm run test` again after each fix, and keep going " +
       "until every test passes. Do not change anything under test/.",
       50, false,
     ),

@@ -32,10 +32,11 @@ import {
   type LedgerRecord,
   type TokenPrice,
 } from "../../core/src/index.js";
-import type { BlindFeatures } from "../../sdk-js/src/blind-features.js";
+import { blindToolId, type BlindFeatures } from "../../sdk-js/src/blind-features.js";
 import {
   acceptProposal,
   createTheoMemory,
+  observeToolUse,
   observeWorkload,
   recentDriftRates,
   reconsiderLever,
@@ -46,6 +47,7 @@ import {
   type TheoCycleResult,
   type TheoMemory,
   type TheoProposalDecision,
+  type TrialEvidence,
 } from "../../sdk-js/src/theo-agent.js";
 import {
   defaultTheoMemoryPath,
@@ -53,7 +55,7 @@ import {
   saveTheoMemory,
 } from "../../sdk-js/src/theo-agent-store.js";
 import { proveCandidates } from "../../sdk-js/src/theo-gate.js";
-import { asBundle, effectiveQualityCeiling, keptOperatorLevers, mergePolicyIntoBundle, type TheoPolicy, type TheoPolicyBundle } from "../../sdk-js/src/theo-policy.js";
+import { asBundle, effectiveQualityCeiling, keptOperatorLevers, leverOnTrial, mergePolicyIntoBundle, type TheoPolicy, type TheoPolicyBundle } from "../../sdk-js/src/theo-policy.js";
 
 const USAGE = `Usage: mesh theo [options]
 
@@ -278,6 +280,20 @@ export function resolveQualityCeiling(
   return { ceilingPercent: requested, note: `Quality ceiling RAISED from ${current}% to ${requested}%${clamped}.` };
 }
 
+/**
+ * The deployment's key for blind features, when this machine has one: beside
+ * the ledger folder (`~/.mesh/blind.key`), where `mesh start` keeps it.
+ */
+export function readBlindKey(ledgerDir: string): string | undefined {
+  for (const path of [join(dirname(ledgerDir), "blind.key"), join(homedir(), ".mesh", "blind.key")]) {
+    try {
+      const key = readFileSync(path, "utf8").trim();
+      if (key !== "") return key;
+    } catch { /* not there: try the next place */ }
+  }
+  return undefined;
+}
+
 /** Read the blind-feature spools into the features Theo observes. */
 function readFeatures(ledgerDir: string): BlindFeatures[] {
   const files = readdirSync(ledgerDir).filter((file) => file.endsWith(".features.jsonl"));
@@ -294,6 +310,36 @@ function readFeatures(ledgerDir: string): BlindFeatures[] {
     }
   }
   return features;
+}
+
+/**
+ * What the ledger shows for each lever on a live trial, counted over the
+ * requests since the trial began on which the lever actually acted (a
+ * conversation that started earlier keeps the policy it started with). The
+ * saving is the lever's own recorded saving as a share of what those requests
+ * would have cost without it.
+ */
+export function trialEvidence(policy: TheoPolicy, events: readonly BillableEvent[]): Record<string, TrialEvidence> {
+  const evidence: Record<string, TrialEvidence> = {};
+  for (const lever of policy.levers) {
+    if (!leverOnTrial(lever) || lever.trial === undefined) continue;
+    const startedAt = lever.trial.startedAt;
+    const acted = events.filter((event) => event.timestamp >= startedAt && event.levers.some((applied) => applied.leverId === lever.lever));
+    const rates = recentDriftRates(acted, Math.max(1, acted.length));
+    let savedUsd = 0;
+    let actualUsd = 0;
+    for (const event of acted) {
+      actualUsd += event.actualUsd ?? 0;
+      for (const applied of event.levers) if (applied.leverId === lever.lever) savedUsd += applied.savedUsd ?? 0;
+    }
+    evidence[lever.lever] = {
+      requests: acted.length,
+      retryRate: rates.retryRate,
+      failureRate: rates.failureRate,
+      ...(savedUsd + actualUsd > 0 ? { savingPercent: (savedUsd / (savedUsd + actualUsd)) * 100 } : {}),
+    };
+  }
+  return evidence;
 }
 
 /** Read the chain-verified ledger events (tampered spools excluded). */
@@ -492,6 +538,10 @@ export async function runTheoOnce(args: TheoRunOptions): Promise<TheoCycleResult
     price,
     retryRate,
     failureRate,
+    // Which tools the workload sends and which it calls, by keyed hash.
+    toolUse: observeToolUse(features),
+    // What the ledger shows for any lever running on a live trial, since it began.
+    trials: trialEvidence(memory.policy, events),
     ...(invoice ? { realisedSavingsUsd: invoice.netVerifiedSavingsUsd } : {}),
   };
 
@@ -522,12 +572,18 @@ export async function runTheoOnce(args: TheoRunOptions): Promise<TheoCycleResult
         ? `${gateKeyNote}. Fix it, or set ANTHROPIC_API_KEY / OPENAI_API_KEY, or pass --provider-url.`
         : "Set ANTHROPIC_API_KEY / OPENAI_API_KEY, pass --gate-key-file <path>, or --provider-url, to run the gate.";
     } else {
-      const queued = runTheoCycle(memory, { observation }, now).memory.hypotheses.map((h) => h.lever);
+      const queuedHypotheses = runTheoCycle(memory, { observation }, now).memory.hypotheses;
+      const queued = queuedHypotheses.map((h) => h.lever);
+      const queuedParams = Object.fromEntries(queuedHypotheses.flatMap((h) => (h.params !== undefined ? [[h.lever, h.params]] : [])));
+      // A lever that names tools by keyed hash is replayed with the same key the proxy observes under.
+      const blindKey = readBlindKey(args.ledgerDir);
       if (queued.length === 0) {
         gateSummary = "No queued lossy levers to prove.";
       } else {
         const proven = await proveCandidates({
           levers: queued,
+          params: queuedParams,
+          ...(blindKey !== undefined ? { toolIdOf: (name: string) => blindToolId(name, blindKey) } : {}),
           requests,
           call: makeProviderCall(provider, args.providerUrl, gateKey),
           price,
@@ -551,7 +607,9 @@ export async function runTheoOnce(args: TheoRunOptions): Promise<TheoCycleResult
   // overwritten. Nothing awaits between this read and the save below.
   if (args.gate) memory = prepare(loadTheoMemory(memoryPath));
 
-  const result = runTheoCycle(memory, { observation, proofs }, now);
+  // With no capture to replay, nothing lossy can be proven by the gate this
+  // cycle: Theo may then offer a live trial of what is safe to try that way.
+  const result = runTheoCycle(memory, { observation: { ...observation, trials: trialEvidence(memory.policy, events) }, proofs, offerTrials: args.gate === undefined }, now);
 
   saveTheoMemory(memoryPath, result.memory);
 

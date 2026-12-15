@@ -118,10 +118,21 @@ export function startPassThrough(port: number, options: PassThroughOptions = {})
             } catch { /* a capture that fails must never break the request */ }
           });
         }
+        // A reply that stops part-way never ends the pipe: without this the
+        // client waits on a response that will not finish.
+        reply.on("error", () => { response.destroy(); });
+        reply.on("close", () => { if (!reply.complete) response.destroy(); });
         reply.pipe(response);
       },
     );
-    upstream.on("error", (error) => { response.writeHead(502); response.end(error.message); });
+    upstream.on("error", (error) => {
+      // The provider's connection can fail after its reply has started. The
+      // headers are gone by then and cannot be sent again: cut the client's
+      // connection so it sees the failure. Writing headers twice throws, and
+      // that took a whole sandbox run down with it (2026-12-02).
+      if (response.headersSent) response.destroy(error);
+      else { response.writeHead(502); response.end(error.message); }
+    });
     if (watch !== undefined) request.on("data", (chunk: Buffer) => { sent.push(chunk); });
     request.pipe(upstream);
   });
