@@ -1,8 +1,16 @@
-# MESH — verified LLM cost reduction, billed only on savings you can recompute
+# Mesh: a local proxy that lowers your LLM API bill and charges 1% of verified savings
 
-MESH is a drop-in wrapper for your OpenAI or Anthropic client that reduces what
-you spend per completed task — and proves it. You pay a percentage of verified
-savings. If your traffic is already optimised, MESH tells you not to pay us.
+Mesh is a local proxy for teams whose products call the Anthropic (Claude) or
+OpenAI-compatible APIs constantly: agents, coding tools, support bots, RAG and
+multi-agent systems. It records every request in a hash-chained ledger on your
+own machine, and charges 1% of verified savings, monthly, nothing else; a month
+that saved nothing bills nothing. You can recompute any invoice yourself with
+`mesh verify`. If your traffic is already optimised, Mesh tells you not to pay
+us. Mesh has no customers yet and has not run on any customer's traffic.
+
+Last updated 29 November 2026. Figures are labelled LIVE (real API calls) or
+SIMULATOR (modelled at providers' published prices, not proven on a real bill),
+and are from `docs/NUMBERS.md`, last reconciled 2026-10-27.
 
 ## What MESH saves, by traffic type
 
